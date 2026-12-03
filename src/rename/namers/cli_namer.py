@@ -144,6 +144,9 @@ class CliNamer(Namer):
             model = self.options.get("model", _CODEX_DEFAULT_MODEL)
             if model:
                 argv += ["-m", str(model)]
+            reasoning_effort = self.options.get("reasoning_effort")
+            if reasoning_effort:
+                argv += ["-c", f"model_reasoning_effort={reasoning_effort}"]
             proc = _run_ephemeral(
                 argv,
                 _CODEX_EPHEMERAL_FLAGS,

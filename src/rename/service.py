@@ -15,7 +15,7 @@ from pathlib import Path
 from . import util
 
 LABEL = "com.github.rename"
-_PASS_ENV = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+_PASS_ENV = ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
 
 
 def _program_args() -> list[str]:

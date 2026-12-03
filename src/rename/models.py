@@ -30,6 +30,7 @@ class Session:
     last_active: float  # epoch seconds of last activity
     cwd: str | None = None  # working directory / project path, if known
     meta: dict[str, Any] = field(default_factory=dict)
+    rename_block_reason: str | None = None  # optional adapter-level constraint
 
     @property
     def short_id(self) -> str:

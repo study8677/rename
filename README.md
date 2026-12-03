@@ -123,7 +123,7 @@ $ rename search postgres --content   # 连消息正文一起搜,带匹配片段
    discover ──► 对每个空闲 ≥ 5m 且有新内容的会话 ──► namer ──► 写回标题
    （按工具）        │                                   │           │
    Claude Code      │ 仍在使用 → 跳过                    │           ├─ Claude Code：追加一行 `ai-title`
-   Codex            │ 自上次改名无变化 → 跳过            │           ├─ Codex：      UPDATE threads SET title
+   Codex            │ 自上次改名无变化 → 跳过            │           ├─ Codex：      thread/name/set
    Cursor           │ 被人工改过名 → 跳过（直到          │           └─ Cursor：     更新 composerHeaders + composerData
                     │     对话出现新内容）              │
 ```
@@ -162,24 +162,23 @@ rename once --session <id>           # 强行只改某一个会话
 | 工具 | 读取 | 写入 | 状态 |
 |------|------|------|------|
 | **Claude Code** | `~/.claude/projects/**/<id>.jsonl` | 追加一行 `ai-title`（纯追加——最安全的写法） | ✅ 稳定 |
-| **Codex** | `~/.codex/state_*.sqlite` + rollout 文件 | `UPDATE threads SET title` | ✅ 稳定 |
+| **Codex** | `session_index.jsonl`、`state_*.sqlite` 和 rollout 文件 | Codex 改名接口 `thread/name/set`，旧版走 SQLite | ✅ 稳定 |
 | **Cursor** | `state.vscdb`（`composerHeaders` + `composerData`） | 同时更新两处标题字段 | ⚠️ 实验性 |
-| **Antigravity** *(Google)* | IDE: `state.vscdb`（`antigravityUnifiedStateSync.trajectorySummaries`）— Companion: `~/.gemini/antigravity/agyhub_summaries_proto.pb` | 重写对应 `CascadeTrajectorySummary` 的 `summary` 字段（Companion 走原子 rename 重写文件） | ⚠️ 实验性 — [看说明](#antigravity-说明) |
+| **Antigravity** *(Google)* | 新版走本机会话接口，旧版读取 IDE 或 Companion 摘要 | 更新标题注释，旧版更新对应的摘要字段 | ⚠️ 实验性 — [看说明](#antigravity-说明) |
 | **Continue** *(continue.dev)* | `~/.continue/sessions/<id>.json` | 改写 `title` + 原子 rename | ⚠️ 实验性 |
 | **Zed** *(zed.dev Assistant)* | `~/Library/Application Support/Zed/conversations/<uuid>.json` 等 | 改写 `summary` / `title` + 原子 rename | ⚠️ 实验性 — schema 随 Zed 版本变 |
 | **Windsurf** *(Codeium)* | `state.vscdb`(Cursor 分支布局) | 复用 Cursor 的写入路径,只换路径 | ⚠️ 实验性 |
 | **Aider** | `.aider.chat.history.md`(每个项目一份) | 写到 `.aider.chat.history.md.title` 旁路文件(Aider 本身只读) | ⚠️ 实验性 — 只读 |
 
-> **关于「应用开着时写入」。** Codex、Cursor 和 Antigravity 都把数据存在正在使用的 SQLite
-> 数据库里。`rename` 写入很谨慎（读取走只读连接、写入设了 `busy_timeout`），而且只碰
-> *空闲*会话。但宿主 App 会把对话缓存在内存里，所以你在磁盘上改的标题，可能在你重新打开
-> 那个对话时被运行中的 App 覆盖。想让结果最可靠，就在 App 关闭时让 `rename` 跑。Claude
-> Code 的纯追加格式没有这个顾虑。
+> Cursor 和旧版 Antigravity 可能用内存缓存覆盖磁盘上改过的标题。新版 Antigravity 通过
+> 桌面应用的本机会话接口更新标题，运行桌面应用时即可改名。
 
 ### Antigravity 说明
 
-Antigravity 有两个形态——**IDE 版**(基于 VS Code 的客户端,带 Gemini 侧边栏)和
-**Companion App**(独立桌面端,Windows-only)。`rename` 两种都支持:
+Antigravity Desktop 2.35 及以上通过本机会话接口读取侧边栏标题和写回新标题。运行中的会话会跳过。
+会话接口暂时不可用时，Rename 可从旧摘要预览标题，待接口恢复后再写回。
+
+早期版本使用下表中的存储。
 
 | 形态 | 标题存储位置 | 格式 |
 |---|---|---|
@@ -198,7 +197,7 @@ Antigravity 有两个形态——**IDE 版**(基于 VS Code 的客户端,带 Gem
 - ✅ **自动改名**对所有产生过 brain artifact 的对话都生效(也就是那些长一点、有计划文档的
   会话——标题最容易跑偏的就是这一类)。短对话还没生成 artifact 的会被「实质内容」闸门跳过,
   这是合理的——没素材也起不了名字。
-- ✅ `rename once --tool antigravity` 手动改名任何时候都能用。
+- ✅ 也可以用 `rename once --tool antigravity` 对当前符合条件的会话改名。
 
 如果以后 Antigravity 出了官方扩展 API 直接暴露对话正文,我们再把那一层接上做全覆盖。
 跟进:[#1](https://github.com/study8677/rename/issues/1).
@@ -224,7 +223,8 @@ Antigravity 有两个形态——**IDE 版**(基于 VS Code 的客户端,带 Gem
 额度）。`auto` **优先用已登录的 `claude`（Haiku）**，没有 `claude` 才用 `codex`
 （默认模型 id：**`gpt-5.3-codex-spark`**）。CLI 起名是一次性调用，不会在 Claude Code /
 Codex 会话列表里再留一条「起名会话」。想要零成本/完全离线？设 `namer = "heuristic"`。
-想固定使用 Codex？设 `namer = "codex"`；模型可在 `[codex] model = "..."` 里改。
+想固定使用 Codex？设 `namer = "codex"`，并在 `[codex]` 中设置 `model`。
+可选的 `reasoning_effort` 只对 Rename 的 Codex 调用生效。
 
 **用自己的 API key。** 想用自己的 Anthropic / OpenAI 账号而不是已登录的 CLI?把
 `namer` 设为 `"anthropic"`(或 `"openai"`),然后在 `config.toml` 对应的小节里填上

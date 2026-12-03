@@ -46,13 +46,13 @@ not officially documented. Each adapter isolates the quirks below.
 
 ### Codex  ✅ stable
 
-- **Location:** titles live in `~/.codex/state_<N>.sqlite` (table `threads`,
-  column `title`, keyed by thread `id`). The full transcript is the rollout JSONL
-  at `threads.rollout_path`.
-- **Title:** `SELECT title FROM threads WHERE id = ?`.
+- **Location:** `~/.codex/state_<N>.sqlite` provides activity and the path
+  to each rollout JSONL.
+- **Title:** the latest name in `session_index.jsonl`, with `threads.title`
+  as a fallback.
 - **Transcript:** rollout `response_item` lines with `payload.type == "message"`.
-- **Write:** `UPDATE threads SET title = ? WHERE id = ?`. The Desktop app reads
-  this column for its thread list.
+- **Write:** Codex App Server `thread/name/set` for indexed sessions.
+  Legacy stores without an index use `UPDATE threads SET title`.
 
 ### Cursor  ⚠️ experimental
 
@@ -67,13 +67,16 @@ not officially documented. Each adapter isolates the quirks below.
 
 ### Antigravity  ⚠️ experimental
 
-Antigravity (Google) ships in two flavors that store conversation summaries
-in **different places** but share the same protobuf schema:
+Antigravity Desktop 2.35 and later uses the local ConversationService.
+Rename lists visible conversations and updates the title annotation through
+that service after checking the conversation's run state and activity.
+
+Earlier releases store summaries in two places that share a protobuf schema:
 
 - **IDE** (the VS Code fork with a Gemini-powered chat sidebar): titles live in
   `state.vscdb` under `antigravityUnifiedStateSync.trajectorySummaries`, a
   base64-encoded protobuf with **plaintext titles**.
-- **Companion App** (standalone desktop client, Windows-only): titles live in
+- **Companion App** (standalone desktop client): titles live in
   `~/.gemini/antigravity/agyhub_summaries_proto.pb`, a raw protobuf file —
   no base64, no envelope wrapping.
 

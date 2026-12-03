@@ -11,6 +11,15 @@ import time
 import pytest
 
 from rename.adapters import _proto, antigravity, claude_code, codex, cursor
+from rename.adapters._antigravity_native import ConversationService
+
+
+@pytest.fixture(autouse=True)
+def isolate_antigravity_storage(tmp_path, monkeypatch):
+    monkeypatch.setattr(antigravity, "_NATIVE_DB", tmp_path / "conversation_summaries.db")
+    monkeypatch.setattr(antigravity, "_COMPANION_PB", tmp_path / "companion.pb")
+    monkeypatch.setattr(antigravity, "_BRAIN_DIR", tmp_path / "brain")
+    monkeypatch.setattr(antigravity, "_state_vscdb", lambda: None)
 
 
 # --------------------------------------------------------------------------- #
@@ -121,6 +130,34 @@ def test_codex_adapter_roundtrip(tmp_path, monkeypatch):
     got = con.execute("SELECT title FROM threads WHERE id=?", (tid,)).fetchone()[0]
     con.close()
     assert got == "Auth refactor"
+
+
+def test_codex_prefers_indexed_title_and_uses_native_rename(tmp_path, monkeypatch):
+    db = tmp_path / "state_5.sqlite"
+    session_id = "019e0000-0000-7000-8000-000000000000"
+    with sqlite3.connect(db) as con:
+        con.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
+            "updated_at_ms INTEGER)"
+        )
+        con.execute("INSERT INTO threads VALUES (?, ?, ?, ?)", (session_id, "SQL title", "", 1))
+    (tmp_path / "session_index.jsonl").write_text(
+        json.dumps({"id": session_id, "thread_name": "Old indexed title"}) + "\n"
+        "{malformed}\n"
+        + json.dumps({"id": session_id, "thread_name": "Current indexed title"}) + "\n",
+        encoding="utf-8",
+    )
+    calls = []
+    monkeypatch.setattr(codex, "_find_state_db", lambda: db)
+    monkeypatch.setattr(codex.shutil, "which", lambda _: "/test/codex")
+    monkeypatch.setattr(codex, "_set_indexed_title", lambda *args: calls.append(args))
+
+    adapter = codex.CodexAdapter()
+    [session] = adapter.discover(0)
+    assert session.title == "Current indexed title"
+    adapter.set_title(session, "New title")
+
+    assert calls == [("/test/codex", tmp_path, session_id, "New title")]
 
 
 def test_codex_skips_archived(tmp_path, monkeypatch):
@@ -372,6 +409,7 @@ def test_antigravity_read_transcript_from_brain(tmp_path, monkeypatch):
         "# Task\n\nMigrate the auth middleware away from the legacy HMAC signer.\n",
         encoding="utf-8",
     )
+    (brain / "bad.md.metadata.json").write_text('{"summary":123}', encoding="utf-8")
     monkeypatch.setattr(antigravity, "_BRAIN_DIR", tmp_path / "brain")
 
     adapter = antigravity.AntigravityAdapter()
@@ -445,10 +483,8 @@ def test_antigravity_set_title_unknown_id_rolls_back(tmp_path, monkeypatch):
     from rename.models import Session
 
     s = Session(tool="antigravity", id=other, title="X", last_active=0, meta={"db": str(db)})
-    # Our rewrite is a no-op when the target isn't found, but the UPDATE still
-    # runs — the file content is byte-identical, which is fine: the existing
-    # entry's title stays "Only one".
-    adapter.set_title(s, "Should not appear")
+    with pytest.raises(RuntimeError, match="title was not updated"):
+        adapter.set_title(s, "Should not appear")
     sessions = adapter.discover(0)
     assert sessions[0].title == "Only one"
 
@@ -526,7 +562,7 @@ def test_antigravity_companion_unicode_title(tmp_path, monkeypatch):
     assert s2.title == "重构支付回调 ✨"
 
 
-def test_antigravity_companion_set_title_unknown_id_is_safe_noop(tmp_path, monkeypatch):
+def test_antigravity_companion_rejects_unknown_id_without_writing(tmp_path, monkeypatch):
     uid = "dddddddd-4444-4444-4444-dddddddddddd"
     other = "eeeeeeee-5555-5555-5555-eeeeeeeeeeee"
     pb = _ag_make_pb_file(
@@ -547,11 +583,83 @@ def test_antigravity_companion_set_title_unknown_id_is_safe_noop(tmp_path, monke
         last_active=0,
         meta={"store": "companion", "pb": str(pb)},
     )
-    adapter.set_title(s, "Should not appear")
-    # No matching entry → rewrite is a no-op; file content is byte-identical.
+    with pytest.raises(RuntimeError, match="title was not updated"):
+        adapter.set_title(s, "Should not appear")
     assert pb.read_bytes() == original_bytes
     sessions = adapter.discover(0)
     assert sessions[0].title == "Only one"
+
+
+@pytest.mark.parametrize("store", ["companion", "vscdb"])
+def test_antigravity_legacy_title_can_be_added_if_field_is_missing(tmp_path, monkeypatch, store):
+    uid = "dddddddd-4444-4444-4444-dddddddddddd"
+    entry = [(uid, _proto.encode_len_field(10, _ag_timestamp_payload(2)))]
+    if store == "companion":
+        pb = _ag_make_pb_file(tmp_path, entry)
+        monkeypatch.setattr(antigravity, "_companion_pb", lambda: pb)
+    else:
+        db = _ag_make_db(tmp_path, entry)
+        monkeypatch.setattr(antigravity, "_state_vscdb", lambda: db)
+    adapter = antigravity.AntigravityAdapter()
+    [session] = adapter.discover(0)
+    assert session.title is None
+    adapter.set_title(session, "First title")
+    [updated] = adapter.discover(0)
+    assert updated.title == "First title"
+    assert updated.last_active == 2
+
+
+def test_antigravity_native_title_and_run_state_guard(tmp_path, monkeypatch):
+    antigravity._NATIVE_DB.touch()
+    native = {
+        "id": "native-1",
+        "annotations": {"title": "Visible title", "pinned": True},
+        "state": {
+            "summary": "Older generated title", "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-03T12:00:00Z",
+        },
+    }
+    client = ConversationService(12345, "fixture")
+    calls = []
+
+    def request(_client, method, payload):
+        if method == "UpdateConversation":
+            calls.append(payload)
+            return {"conversation": {**native, "annotations": {"title": "Updated title"}}}
+        assert method == "GetConversation"
+        return native
+
+    monkeypatch.setattr(ConversationService, "request", request)
+    monkeypatch.setattr(antigravity, "discover_conversations", lambda _: (client, [native]))
+    adapter = antigravity.AntigravityAdapter()
+    [session] = adapter.discover(0)
+    assert session.title == "Visible title"
+    adapter.set_title(session, "Updated title")
+    assert calls == [{"conversationId": "native-1", "annotations": {"title": "Updated title"}}]
+    native["state"]["runState"] = "RUN_STATE_RUNNING"
+    [running] = adapter.discover(0)
+    assert running.rename_block_reason
+    with pytest.raises(RuntimeError, match="no longer idle"):
+        adapter.set_title(session, "Stale rename")
+    assert len(calls) == 1
+
+
+def test_antigravity_modern_store_never_writes_legacy_file_when_api_is_offline(
+    tmp_path, monkeypatch,
+):
+    uid = "eeeeeeee-5555-5555-5555-eeeeeeeeeeee"
+    pb = _ag_make_pb_file(
+        tmp_path,
+        [(uid, _ag_make_summary(summary="Old title", trajectory_id=uid, last_user_input=2))],
+    )
+    antigravity._NATIVE_DB.touch()
+    monkeypatch.setattr(antigravity, "_companion_pb", lambda: pb)
+    adapter = antigravity.AntigravityAdapter()
+    [session] = adapter.discover(0)
+    assert session.title == "Old title"
+    assert session.rename_block_reason
+    with pytest.raises(RuntimeError, match="API is unavailable"):
+        adapter.set_title(session, "Shall not appear")
 
 
 def test_antigravity_companion_malformed_file_survives(tmp_path, monkeypatch):
