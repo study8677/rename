@@ -54,7 +54,7 @@ class Engine:
         include_historical: bool = False,
     ):
         """Return (status, sig, msgs) without naming. status is one of
-        historical | active | no-activity | namer-artifact | thin | unchanged | candidate.
+        historical | active | blocked | no-activity | namer-artifact | thin | unchanged | candidate.
 
         ``historical`` means the session existed before the daemon's first
         run on this machine — we leave those alone so rename never
@@ -68,6 +68,8 @@ class Engine:
                 return ("historical", None, None)
         if s.idle_seconds(now_ts) < self.cfg.idle_seconds:
             return ("active", None, None)
+        if s.rename_block_reason:
+            return ("blocked", None, None)
         prev = self.state.get(adapter.name, s.id)
         if prev and prev.get("seen_active") == s.last_active:
             return ("no-activity", None, None)
@@ -121,6 +123,8 @@ class Engine:
             return RenamePlan(
                 s, "skip", reason=f"active ({util.fmt_dur(s.idle_seconds(now_ts))} idle)"
             )
+        if status == "blocked":
+            return RenamePlan(s, "skip", reason=s.rename_block_reason or "unavailable")
         if status == "no-activity":
             return RenamePlan(s, "skip", reason="no activity since last check")
         if status == "namer-artifact":

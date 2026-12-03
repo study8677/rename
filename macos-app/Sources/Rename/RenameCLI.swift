@@ -74,31 +74,58 @@ struct RenameCLI {
 
     @discardableResult
     func run(_ args: [String], timeout: TimeInterval = 60) throws -> Data {
+        try capture(args, timeout: timeout).stdout
+    }
+
+    private func capture(_ args: [String], timeout: TimeInterval?) throws
+        -> (stdout: Data, stderr: String)
+    {
+        // A child can fill a pipe and block before it exits. File-backed
+        // output lets it finish even when a session list is large.
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(
+            "rename-cli-\(UUID().uuidString)", isDirectory: true
+        )
+        try files.createDirectory(
+            at: directory, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? files.removeItem(at: directory) }
+
+        let stdoutURL = directory.appendingPathComponent("stdout")
+        let stderrURL = directory.appendingPathComponent("stderr")
+        try Data().write(to: stdoutURL)
+        try Data().write(to: stderrURL)
+        let stdout = try FileHandle(forWritingTo: stdoutURL)
+        defer { try? stdout.close() }
+        let stderr = try FileHandle(forWritingTo: stderrURL)
+        defer { try? stderr.close() }
+
         let p = Process()
         p.executableURL = executable
         p.arguments = args
-        let out = Pipe()
-        let err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
+        p.standardOutput = stdout
+        p.standardError = stderr
         try p.run()
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
+        if let timeout {
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            while p.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if p.isRunning {
+                p.terminate()
+                Thread.sleep(forTimeInterval: 0.2)
+                if p.isRunning { p.interrupt() }
+                throw POSIXError(.ETIMEDOUT)
+            }
         }
-        if p.isRunning {
-            p.terminate()
-            Thread.sleep(forTimeInterval: 0.2)
-            if p.isRunning { p.interrupt() }
-        }
-        let stdoutData = out.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let stderrText = String(decoding: try Data(contentsOf: stderrURL), as: UTF8.self)
         if p.terminationStatus != 0 {
-            let stderr = String(data: stderrData, encoding: .utf8) ?? ""
-            throw RenameCLIError.failed(stderr: stderr, code: p.terminationStatus)
+            throw RenameCLIError.failed(stderr: stderrText, code: p.terminationStatus)
         }
-        return stdoutData
+        return (try Data(contentsOf: stdoutURL), stderrText)
     }
 
     // MARK: - Typed commands ------------------------------------------------
@@ -145,28 +172,12 @@ struct RenameCLI {
     func renameHistorical(dryRun: Bool = false) throws -> String {
         var args = ["once", "--historical", "--all"]
         if dryRun { args.append("--dry-run") }
-        return try runReturningStderr(args, timeout: 60 * 60)  // up to an hour
+        return try runReturningStderr(args)
     }
 
-    private func runReturningStderr(_ args: [String], timeout: TimeInterval = 240) throws -> String {
-        let p = Process()
-        p.executableURL = executable
-        p.arguments = args
-        let err = Pipe()
-        p.standardOutput = Pipe()
-        p.standardError = err
-        try p.run()
-        // We deliberately don't enforce the timeout for the historical pass —
-        // the user has consented to a long-running operation. The timeout
-        // here is just a parameter for future callers.
-        _ = timeout
-        p.waitUntilExit()
-        let stderrData = err.fileHandleForReading.readDataToEndOfFile()
-        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
-        if p.terminationStatus != 0 {
-            throw RenameCLIError.failed(stderr: stderr, code: p.terminationStatus)
-        }
-        return stderr
+    private func runReturningStderr(_ args: [String]) throws -> String {
+        // Rename passes can run for a long time, especially the historical pass.
+        try capture(args, timeout: nil).stderr
     }
 
     private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {

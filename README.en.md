@@ -129,7 +129,7 @@ $ rename search postgres --content   # also grep message text, with snippets
    discover ──► for each session idle ≥ 5m with NEW content ──► namer ──► write title back
    (per tool)         │                                           │            │
    Claude Code        │ skip if still active                      │            ├─ Claude Code: append an `ai-title` line
-   Codex              │ skip if unchanged since last rename        │            ├─ Codex:       UPDATE threads SET title
+   Codex              │ skip if unchanged since last rename        │            ├─ Codex:       thread/name/set
    Cursor             │ skip if a human renamed it (until          │            └─ Cursor:      patch composerHeaders + composerData
                       │      the conversation moves on)            │
 ```
@@ -172,25 +172,25 @@ rename once --session <id>           # force-rename one specific session
 | Tool | Reads | Writes | Status |
 |------|-------|--------|--------|
 | **Claude Code** | `~/.claude/projects/**/<id>.jsonl` | appends an `ai-title` line (append-only — the safest write) | ✅ stable |
-| **Codex** | `~/.codex/state_*.sqlite` + rollout files | `UPDATE threads SET title` | ✅ stable |
+| **Codex** | `session_index.jsonl`, `state_*.sqlite`, and rollout files | Codex `thread/name/set`, with a SQLite fallback on legacy stores | ✅ stable |
 | **Cursor** | `state.vscdb` (`composerHeaders` + `composerData`) | patches both title fields | ⚠️ experimental |
-| **Antigravity** *(Google)* | IDE: `state.vscdb` (`antigravityUnifiedStateSync.trajectorySummaries`) — Companion: `~/.gemini/antigravity/agyhub_summaries_proto.pb` | rewrites the `summary` field of one `CascadeTrajectorySummary` (atomic-rename for the Companion file) | ⚠️ experimental — [see notes](#antigravity-notes) |
+| **Antigravity** *(Google)* | Local Conversation API or legacy IDE and Companion summaries | Updates the title annotation or the legacy summary field | ⚠️ experimental — [see notes](#antigravity-notes) |
 | **Continue** *(continue.dev)* | `~/.continue/sessions/<id>.json` | rewrites `title` and atomic-renames the file | ⚠️ experimental |
 | **Zed** *(zed.dev Assistant)* | `~/Library/Application Support/Zed/conversations/<uuid>.json` (etc.) | rewrites `summary` / `title` and atomic-renames | ⚠️ experimental — schema varies by Zed version |
 | **Windsurf** *(Codeium)* | `state.vscdb` (Cursor-fork layout) | reuses the Cursor write path with the Windsurf store path | ⚠️ experimental |
 | **Aider** | `.aider.chat.history.md` (per project) | sidecar `.aider.chat.history.md.title` file (read-only as far as Aider itself is concerned) | ⚠️ experimental — read-only |
 
-> **A note on writing while the app is open.** Codex, Cursor and Antigravity keep their data
-> in live SQLite databases. `rename` writes carefully (read-only reads, `busy_timeout` on
-> writes), and only ever touches *idle* sessions. Still, the host apps cache chats in memory,
-> so a title you change on disk may be overwritten if you reopen that exact chat in the
-> running app. For the most reliable results, let `rename` run while the app is closed.
-> Claude Code's append-only format has no such caveat.
+> Cursor and older Antigravity builds may overwrite titles changed on disk while
+> the app is open. Current Antigravity releases update titles through the running
+> app's local Conversation API.
 
 ### Antigravity notes
 
-Antigravity ships in two forms — the **IDE** (a VS Code fork with a Gemini sidebar)
-and a standalone **Companion App** (Windows-only). `rename` supports both:
+Antigravity Desktop 2.35 and later reads and writes sidebar titles through its
+local Conversation API. Rename skips active conversations and waits for the
+API to become available before writing titles.
+
+Earlier releases use these metadata stores.
 
 | Flavor | Title store | Format |
 |---|---|---|
@@ -211,7 +211,7 @@ are the material `rename` feeds to the namer.
   (longer / planning-heavy chats — the ones whose title most often drifts). Short
   chats with no artifacts are skipped by the substance gate, which is fine — there'd
   be nothing to title with anyway.
-- ✅ Manual `rename once --tool antigravity` works regardless.
+- ✅ Run `rename once --tool antigravity` to rename eligible conversations in one pass.
 
 If Antigravity ships an extension API exposing raw chat-session transcripts later,
 we'll wire it in for full coverage. Track at
@@ -239,7 +239,8 @@ using credits you already have. `auto` **prefers the logged-in `claude` CLI (Hai
 and only uses `codex` (default model id **`gpt-5.3-codex-spark`**) if `claude` is not
 installed. CLI naming calls are ephemeral and must not show up as extra sessions in
 Claude Code / Codex. Prefer zero cost / fully offline? Set `namer = "heuristic"`.
-Want to force Codex? Set `namer = "codex"` and change `[codex] model = "..."`.
+To use Codex, set `namer = "codex"` and set `model` in the `[codex]` table.
+The optional `reasoning_effort` applies only to Rename's Codex calls.
 
 **Bring your own key.** Want to use your own Anthropic/OpenAI account instead of a
 logged-in CLI? Set `namer = "anthropic"` (or `"openai"`) and drop your key into the

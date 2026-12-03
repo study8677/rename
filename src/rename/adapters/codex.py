@@ -1,18 +1,23 @@
 """Codex adapter.
 
-Titles live in ``~/.codex/state_<N>.sqlite`` (table ``threads``, column
-``title``, keyed by thread ``id``). The full transcript is the rollout JSONL at
-``threads.rollout_path``. Renaming is a single ``UPDATE threads SET title=?``;
-the Codex Desktop app reads this column for its thread list.
+SQLite stores thread activity and rollout paths. Desktop uses indexed names
+from ``session_index.jsonl`` when present. Use the Codex app server to change
+these names so Codex handles persistence and locking.
 """
 
 from __future__ import annotations
 
 import json
+import queue
 import re
+import shutil
 import sqlite3
+import subprocess
+import threading
+import time
 from pathlib import Path
 
+from .. import __version__
 from ..models import Message, Session
 from ._sqlite import connect_read, connect_write
 from .base import Adapter
@@ -20,6 +25,8 @@ from .base import Adapter
 _VER_RE = re.compile(r"state_(\d+)\.sqlite$")
 _FULL_COLS = "id,title,rollout_path,updated_at_ms,cwd,archived,first_user_message"
 _MIN_COLS = "id,title,rollout_path,updated_at_ms"
+_INDEX = "session_index.jsonl"
+_RPC_TIMEOUT = 15
 
 
 def _codex_root() -> Path:
@@ -54,6 +61,86 @@ def _content_text(content) -> str:
     return ""
 
 
+def _indexed_titles(path: Path) -> dict[str, str]:
+    titles = {}
+    try:
+        with path.open(encoding="utf-8", errors="replace") as file:
+            for line in file:
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict):
+                    thread_id = entry.get("id")
+                    name = entry.get("thread_name")
+                    if isinstance(thread_id, str) and isinstance(name, str) and name.strip():
+                        titles[thread_id] = name.strip()
+    except OSError:
+        pass
+    return titles
+
+
+def _set_indexed_title(executable: str, root: Path, thread_id: str, title: str) -> None:
+    with subprocess.Popen(
+        [executable, "app-server", "--listen", "stdio://"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        encoding="utf-8",
+    ) as server:
+        assert server.stdin is not None and server.stdout is not None
+        replies: queue.Queue[str | None] = queue.Queue()
+
+        def read_replies():
+            try:
+                for line in server.stdout:
+                    replies.put(line)
+            finally:
+                replies.put(None)
+
+        threading.Thread(target=read_replies, daemon=True).start()
+
+        def send(message: dict):
+            server.stdin.write(json.dumps(message) + "\n")
+            server.stdin.flush()
+
+        def receive(request_id: int) -> dict:
+            deadline = time.monotonic() + _RPC_TIMEOUT
+            while time.monotonic() < deadline:
+                try:
+                    line = replies.get(timeout=max(0, deadline - time.monotonic()))
+                except queue.Empty:
+                    break
+                if line is None:
+                    raise RuntimeError("Codex app server disconnected")
+                reply = json.loads(line)
+                if reply.get("id") == request_id:
+                    if "error" in reply:
+                        raise RuntimeError(f"Codex app server: {reply['error']['message']}")
+                    return reply["result"]
+            raise RuntimeError("Codex app server did not respond in time")
+
+        try:
+            send({
+                "id": 1, "method": "initialize",
+                "params": {"clientInfo": {"name": "rename", "version": __version__}},
+            })
+            codex_home = receive(1).get("codexHome")
+            if not codex_home or Path(codex_home).resolve() != root.resolve():
+                raise RuntimeError("Codex app server uses a different session store")
+            send({"method": "initialized"})
+            send({
+                "id": 2, "method": "thread/name/set",
+                "params": {"threadId": thread_id, "name": title},
+            })
+            receive(2)
+        finally:
+            server.stdin.close()
+            try:
+                server.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
 class CodexAdapter(Adapter):
     name = "codex"
     label = "Codex"
@@ -65,6 +152,7 @@ class CodexAdapter(Adapter):
         db = _find_state_db()
         if not db:
             return []
+        titles = _indexed_titles(db.parent / _INDEX)
         since_ms = int(since * 1000)
         con = connect_read(db)
         try:
@@ -93,7 +181,7 @@ class CodexAdapter(Adapter):
                     Session(
                         tool=self.name,
                         id=r["id"],
-                        title=r.get("title"),
+                        title=titles.get(r["id"], r.get("title")),
                         last_active=updated / 1000.0,
                         cwd=r.get("cwd"),
                         meta={
@@ -140,7 +228,13 @@ class CodexAdapter(Adapter):
         return msgs
 
     def set_title(self, session: Session, title: str) -> None:
-        db = session.meta["db"]
+        db = Path(session.meta["db"])
+        if (db.parent / _INDEX).exists():
+            executable = shutil.which("codex")
+            if not executable:
+                raise RuntimeError("Codex CLI is required to update indexed titles")
+            _set_indexed_title(executable, db.parent, session.id, title)
+            return
         con = connect_write(db)
         try:
             con.execute(

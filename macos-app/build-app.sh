@@ -30,6 +30,7 @@ mkdir -p "${APP}/Contents/Resources"
 
 cp "${BIN}" "${APP}/Contents/MacOS/Rename"
 cp Resources/Info.plist "${APP}/Contents/Info.plist"
+cp Resources/Rename.icns "${APP}/Contents/Resources/Rename.icns"
 
 # SPM emits the resource bundle alongside the binary; copy it inside.
 BUILD_DIR="$(dirname "${BIN}")"

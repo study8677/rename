@@ -1,7 +1,8 @@
 """Antigravity adapter.
 
-Google's Antigravity comes in two flavors that store conversation summaries
-in different places:
+Current Antigravity desktop releases use their local ConversationService for
+visible titles and title updates. Earlier releases store summaries in two
+formats:
 
 * **IDE** (VS Code-based): a VS Code-style ``state.vscdb`` SQLite database at
   ``~/Library/Application Support/Antigravity/...`` (macOS) or
@@ -55,16 +56,23 @@ import base64
 import json
 import os
 import sqlite3
+import stat
+import tempfile
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ..models import Message, Session
 from . import _proto
+from ._antigravity_native import discover_conversations, display_title
 from ._sqlite import connect_read, connect_write
 from .base import Adapter
 
 _KEY = "antigravityUnifiedStateSync.trajectorySummaries"
-_BRAIN_DIR = Path.home() / ".gemini/antigravity/brain"
-_COMPANION_PB = Path.home() / ".gemini/antigravity/agyhub_summaries_proto.pb"
+_ROOT = Path.home() / ".gemini/antigravity"
+_BRAIN_DIR = _ROOT / "brain"
+_COMPANION_PB = _ROOT / "agyhub_summaries_proto.pb"
+_NATIVE_DB = _ROOT / "conversation_summaries.db"
 
 # Per-artifact and total caps so a giant implementation_plan.md doesn't blow
 # the namer's prompt budget. The namer's build_excerpt also trims further.
@@ -226,13 +234,20 @@ def _summary_field(inner: bytes, field_num: int):
 
 def _rewrite_inner_summary(inner: bytes, new_summary_bytes: bytes) -> bytes:
     """Replace field 1 (summary) inside CascadeTrajectorySummary."""
-    return _proto.rewrite(
+    replacement = _proto.encode_len_field(_F_SUMMARY, new_summary_bytes)
+    found = False
+
+    def replace(_fn, _wt, _val):
+        nonlocal found
+        found = True
+        return replacement
+
+    updated = _proto.rewrite(
         inner,
         when=lambda fn, wt, val: fn == _F_SUMMARY and wt == _proto.WIRE_LEN,
-        replace=lambda _fn, _wt, _val: _proto.encode_len_field(
-            _F_SUMMARY, new_summary_bytes
-        ),
+        replace=replace,
     )
+    return updated if found else replacement + updated
 
 
 def _entry_matches(entry_bytes: bytes, target_uid_bytes: bytes) -> bool:
@@ -313,6 +328,26 @@ def _rewrite_pb_summary(pb_bytes: bytes, target_uid: str, new_summary: str) -> b
     )
 
 
+def _confirm_summary(entries: list[tuple[str, bytes]], session_id: str, title: str) -> None:
+    updated = [inner for uid, inner in entries if uid == session_id]
+    if not updated or any(
+        _summary_field(inner, _F_SUMMARY) != title.encode("utf-8") for inner in updated
+    ):
+        raise RuntimeError("Antigravity conversation title was not updated")
+
+
+def _last_active(value: str | None) -> float:
+    if not value:
+        return 0
+    try:
+        date = datetime.fromisoformat(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(0, date.timestamp())
+    except (ValueError, OSError, OverflowError):
+        return 0
+
+
 # --------------------------------------------------------------------------- #
 # Adapter
 # --------------------------------------------------------------------------- #
@@ -321,13 +356,75 @@ class AntigravityAdapter(Adapter):
     label = "Antigravity"
 
     def available(self) -> bool:
-        return _state_vscdb() is not None or _companion_pb() is not None
+        return _NATIVE_DB.is_file() or _state_vscdb() is not None or _companion_pb() is not None
 
     def discover(self, since: float) -> list[Session]:
-        out: list[Session] = []
-        out.extend(self._discover_vscdb(since))
-        out.extend(self._discover_companion(since))
-        return out
+        native_store = _NATIVE_DB.is_file()
+        if native_store:
+            native_sessions = self._discover_native(since)
+            if native_sessions is not None:
+                return native_sessions
+
+        sessions: dict[str, Session] = {}
+        for session in self._discover_vscdb(since) + self._discover_companion(since):
+            previous = sessions.get(session.id)
+            if previous is None or previous.last_active <= session.last_active:
+                if native_store:
+                    session.rename_block_reason = "Antigravity Conversation API is unavailable"
+                sessions[session.id] = session
+        return list(sessions.values())
+
+    def _discover_native(self, since: float) -> list[Session] | None:
+        native = discover_conversations(_NATIVE_DB.parent)
+        if native is None:
+            return None
+        client, conversations = native
+        try:
+            with closing(connect_read(_NATIVE_DB)) as con:
+                indexed = {
+                    uid: (uris, bool(busy))
+                    for uid, uris, busy in con.execute(
+                        "SELECT conversation_id, workspace_uris, not_fully_idle "
+                        "FROM conversation_summaries"
+                    )
+                }
+        except sqlite3.Error:
+            indexed = {}
+
+        sessions = {}
+        for conversation in conversations:
+            uid = conversation["id"]
+            state = conversation.get("state", {})
+            updated = state.get("updateTime")
+            created = conversation.get("metadata", {}).get("createTime")
+            last_active = _last_active(updated or created)
+            if last_active < since:
+                continue
+            workspace_uris, busy = indexed.get(uid, ("[]", False))
+            cwd = None
+            try:
+                workspaces = json.loads(workspace_uris or "[]")
+                if (
+                    isinstance(workspaces, list)
+                    and workspaces
+                    and isinstance(workspaces[0], str)
+                ):
+                    cwd = workspaces[0]
+            except (TypeError, ValueError):
+                pass
+            sessions[uid] = Session(
+                tool=self.name,
+                id=uid,
+                title=display_title(conversation),
+                last_active=last_active,
+                cwd=cwd,
+                meta={"store": "native", "service": client, "updated": updated},
+                rename_block_reason=(
+                    "Antigravity conversation is still running"
+                    if busy or state.get("runState") != "RUN_STATE_IDLE" else None
+                ),
+            )
+        return list(sessions.values())
 
     def _build_session(
         self, *, uid: str, inner: bytes, since: float, meta: dict
@@ -373,7 +470,11 @@ class AntigravityAdapter(Adapter):
         if not row or not row[0]:
             return []
         out: list[Session] = []
-        for uid, inner in _parse_vscdb_entries(row[0]):
+        try:
+            entries = _parse_vscdb_entries(row[0])
+        except (ValueError, IndexError):
+            return []
+        for uid, inner in entries:
             sess = self._build_session(
                 uid=uid,
                 inner=inner,
@@ -423,14 +524,20 @@ class AntigravityAdapter(Adapter):
         for meta in sorted(brain.glob("*.metadata.json")):
             try:
                 data = json.loads(meta.read_text("utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 continue
-            summary = (data.get("summary") or "").strip()
-            if not summary:
+            if not isinstance(data, dict):
                 continue
-            kind = (data.get("artifactType") or "").removeprefix("ARTIFACT_TYPE_").lower()
+            summary = data.get("summary")
+            if not isinstance(summary, str) or not summary.strip():
+                continue
+            artifact_type = data.get("artifactType")
+            kind = (
+                artifact_type.removeprefix("ARTIFACT_TYPE_").lower()
+                if isinstance(artifact_type, str) else ""
+            )
             label = kind or meta.name.removesuffix(".metadata.json")
-            msgs.append(Message(role="user", text=f"[{label}] {summary}"))
+            msgs.append(Message(role="user", text=f"[{label}] {summary.strip()}"))
 
         # 2) Full markdown bodies — fuller context for LLM namers.
         for md in sorted(brain.glob("*.md")):
@@ -449,8 +556,14 @@ class AntigravityAdapter(Adapter):
         return msgs[-_MAX_MSGS:]
 
     def set_title(self, session: Session, title: str) -> None:
+        if session.rename_block_reason:
+            raise RuntimeError(session.rename_block_reason)
         store = session.meta.get("store", "vscdb")
-        if store == "companion":
+        if store == "native":
+            session.meta["service"].set_title(
+                session.id, title, session.title, session.meta["updated"]
+            )
+        elif store == "companion":
             self._set_title_companion(session, title)
         else:
             self._set_title_vscdb(session, title)
@@ -467,6 +580,7 @@ class AntigravityAdapter(Adapter):
             if not row or not row[0]:
                 raise RuntimeError("trajectorySummaries row missing")
             new_value = _rewrite_vscdb_summary(row[0], session.id, title)
+            _confirm_summary(_parse_vscdb_entries(new_value), session.id, title)
             r = con.execute(
                 "UPDATE ItemTable SET value = ? WHERE key = ?", (new_value, _KEY)
             )
@@ -487,14 +601,14 @@ class AntigravityAdapter(Adapter):
         pb_path = Path(session.meta["pb"])
         data = pb_path.read_bytes()
         new_data = _rewrite_pb_summary(data, session.id, title)
-        tmp = pb_path.with_suffix(pb_path.suffix + ".rename.tmp")
-        tmp.write_bytes(new_data)
+        _confirm_summary(_parse_pb_entries(new_data), session.id, title)
+        fd, tmp = tempfile.mkstemp(prefix=f".{pb_path.name}.", dir=pb_path.parent)
         try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(new_data)
+            os.chmod(tmp, stat.S_IMODE(pb_path.stat().st_mode))
+            if pb_path.read_bytes() != data:
+                raise RuntimeError("Antigravity summary file changed during rename")
             os.replace(tmp, pb_path)
-        except OSError:
-            # Best-effort cleanup of the tmp file before propagating.
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+        finally:
+            Path(tmp).unlink(missing_ok=True)
