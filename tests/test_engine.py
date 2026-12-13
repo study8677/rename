@@ -322,3 +322,155 @@ def test_baseline_does_not_block_new_activity(tmp_path):
     renamed, _ = eng.tick()
     assert renamed == 1
     assert adapter.writes == [("s1", "Billing export")]
+
+
+def test_codex_indexed_title_persists_and_refreshes_end_to_end(tmp_path, monkeypatch):
+    """Full synthetic Codex lifecycle: rename persists to session_index.jsonl
+    and SQLite, survives updated_at_ms bump without double-renaming, respects
+    manual edits, and refreshes when new messages arrive."""
+    import json
+    import sqlite3
+    import sys
+
+    from rename import service
+    from rename.adapters import codex
+    from rename.namers.heuristic import HeuristicNamer
+
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir(parents=True)
+    db = codex_home / "state_5.sqlite"
+    idx = codex_home / "session_index.jsonl"
+    rollout = codex_home / "sessions" / "rollout.jsonl"
+    rollout.parent.mkdir(parents=True)
+
+    tid = "019e0000-0000-7000-8000-000000000099"
+    old_ms = int((time.time() - 900) * 1000)
+
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
+        "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
+    )
+    con.execute(
+        "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
+        (tid, "Check git status", str(rollout), old_ms, str(tmp_path), 0, "Check git status"),
+    )
+    con.commit()
+    con.close()
+
+    rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": tid}}) + "\n"
+        + json.dumps({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Fix Stripe webhook verification"}],
+            },
+        }) + "\n",
+        encoding="utf-8",
+    )
+    idx.write_text(
+        json.dumps({"id": tid, "thread_name": "Check git status"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Synthetic codex app-server mirroring real Codex: updates session_index.jsonl,
+    # threads.title, and bumps threads.updated_at_ms.
+    server_script = tmp_path / "codex_server.py"
+    server_script.write_text(
+        """\
+import json, os, sqlite3, sys, time
+from pathlib import Path
+
+root = Path(os.environ["CODEX_HOME"])
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"id": rid, "result": {"codexHome": str(root)}}), flush=True)
+    elif method == "thread/name/set":
+        p = msg["params"]
+        with (root / "session_index.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"id": p["threadId"], "thread_name": p["name"]}) + "\\n")
+        con = sqlite3.connect(root / "state_5.sqlite")
+        con.execute(
+            "UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?",
+            (p["name"], int(time.time() * 1000), p["threadId"]),
+        )
+        con.commit()
+        con.close()
+        print(json.dumps({"id": rid, "result": {}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    real_popen = codex.subprocess.Popen
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(codex.shutil, "which", lambda _: "/synthetic/codex")
+    monkeypatch.setattr(
+        codex.subprocess,
+        "Popen",
+        lambda argv, **kw: real_popen([sys.executable, str(server_script), *argv[1:]], **kw),
+    )
+
+    assert service._passthrough_env()["CODEX_HOME"] == str(codex_home)
+
+    adapter = codex.CodexAdapter()
+    eng = _engine(tmp_path, adapter, HeuristicNamer())
+
+    # 1. Initial rename persists to both session_index.jsonl and SQLite
+    renamed, _ = eng.tick(include_historical=True)
+    assert renamed == 1
+    first_title = adapter.discover(0)[0].title
+    assert first_title and "stripe" in first_title.lower()
+    assert codex._indexed_titles(idx)[tid] == first_title
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT title FROM threads WHERE id=?", (tid,)).fetchone()[0] == first_title
+    con.close()
+
+    # 2. Even after thread/name/set bumped updated_at_ms and idle window passes,
+    # content signature prevents redundant re-rename.
+    bumped_old_ms = int((time.time() - 600) * 1000)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE threads SET updated_at_ms = ? WHERE id = ?", (bumped_old_ms, tid))
+    con.commit()
+    con.close()
+    assert eng.tick() == (0, 0)
+
+    # 3. Manual title edit in session_index.jsonl is respected when no new content
+    with idx.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"id": tid, "thread_name": "My manual Codex title"}) + "\n")
+    assert adapter.discover(0)[0].title == "My manual Codex title"
+    assert eng.tick() == (0, 0)
+    assert adapter.discover(0)[0].title == "My manual Codex title"
+
+    # 4. New conversation turn arrives and goes idle -> title refreshes automatically
+    with rollout.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Now migrate billing invoices to Postgres",
+                    }],
+                },
+            }) + "\n"
+        )
+    newer_idle_ms = int((time.time() - 400) * 1000)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE threads SET updated_at_ms = ? WHERE id = ?", (newer_idle_ms, tid))
+    con.commit()
+    con.close()
+
+    renamed2, _ = eng.tick()
+    assert renamed2 == 1
+    refreshed = adapter.discover(0)[0].title
+    assert refreshed != "My manual Codex title"
+    assert "postgres" in refreshed.lower() or "billing" in refreshed.lower()
+    assert codex._indexed_titles(idx)[tid] == refreshed

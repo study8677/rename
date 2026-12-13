@@ -8,6 +8,7 @@ these names so Codex handles persistence and locking.
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
 import shutil
@@ -30,7 +31,23 @@ _RPC_TIMEOUT = 15
 
 
 def _codex_root() -> Path:
-    return Path.home() / ".codex"
+    raw = os.environ.get("CODEX_HOME")
+    return Path(raw).expanduser() if raw else Path.home() / ".codex"
+
+
+def _find_codex_executable() -> str | None:
+    found = shutil.which("codex")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / ".local" / "bin" / "codex",
+        Path("/opt/homebrew/bin/codex"),
+        Path("/usr/local/bin/codex"),
+        Path("/Applications/Codex.app/Contents/Resources/codex"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 def _find_state_db() -> Path | None:
@@ -81,10 +98,13 @@ def _indexed_titles(path: Path) -> dict[str, str]:
 
 
 def _set_indexed_title(executable: str, root: Path, thread_id: str, title: str) -> None:
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(root)
     with subprocess.Popen(
         [executable, "app-server", "--listen", "stdio://"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         encoding="utf-8",
+        env=env,
     ) as server:
         assert server.stdin is not None and server.stdout is not None
         replies: queue.Queue[str | None] = queue.Queue()
@@ -111,11 +131,21 @@ def _set_indexed_title(executable: str, root: Path, thread_id: str, title: str) 
                     break
                 if line is None:
                     raise RuntimeError("Codex app server disconnected")
-                reply = json.loads(line)
+                if not line.strip():
+                    continue
+                try:
+                    reply = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(reply, dict):
+                    continue
                 if reply.get("id") == request_id:
                     if "error" in reply:
-                        raise RuntimeError(f"Codex app server: {reply['error']['message']}")
-                    return reply["result"]
+                        err = reply["error"]
+                        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                        raise RuntimeError(f"Codex app server: {msg}")
+                    result = reply.get("result")
+                    return result if isinstance(result, dict) else {}
             raise RuntimeError("Codex app server did not respond in time")
 
         try:
@@ -123,7 +153,8 @@ def _set_indexed_title(executable: str, root: Path, thread_id: str, title: str) 
                 "id": 1, "method": "initialize",
                 "params": {"clientInfo": {"name": "rename", "version": __version__}},
             })
-            codex_home = receive(1).get("codexHome")
+            init_result = receive(1)
+            codex_home = init_result.get("codexHome")
             if not codex_home or Path(codex_home).resolve() != root.resolve():
                 raise RuntimeError("Codex app server uses a different session store")
             send({"method": "initialized"})
@@ -230,7 +261,7 @@ class CodexAdapter(Adapter):
     def set_title(self, session: Session, title: str) -> None:
         db = Path(session.meta["db"])
         if (db.parent / _INDEX).exists():
-            executable = shutil.which("codex")
+            executable = _find_codex_executable()
             if not executable:
                 raise RuntimeError("Codex CLI is required to update indexed titles")
             _set_indexed_title(executable, db.parent, session.id, title)

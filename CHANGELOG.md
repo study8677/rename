@@ -5,6 +5,22 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+- **Codex sidebar title persistence and refresh (#8, #9).** Codex now prefers
+  `session_index.jsonl` for indexed session titles and updates them via the
+  Codex App Server (`thread/name/set`) so Codex Desktop and CLI both persist
+  and refresh renamed titles instead of only updating SQLite `threads.title`.
+- **Codex store & binary resolution.** Respect `CODEX_HOME` (and pass it
+  through background service installation and app-server calls), fall back to
+  standard install paths such as `~/.local/bin/codex` when `PATH` is
+  restricted (e.g. macOS `.app` / `launchd`), and ignore non-JSON stdout lines
+  from `codex app-server`.
+- **Antigravity Desktop title sync (#9).** Uses the local `ConversationService`
+  API with run-state guards instead of mutating legacy stores while active.
+- **macOS menu-bar app & daemon env (#9).** Added `Rename.icns`, raised CLI
+  output capture limits, and propagated `XDG_CONFIG_HOME` / `XDG_STATE_HOME` /
+  `CODEX_HOME` to the background service.
+
 ## [1.0.1] - 2026-08-19
 
 ### Fixed

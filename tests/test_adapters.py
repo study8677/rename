@@ -160,6 +160,88 @@ def test_codex_prefers_indexed_title_and_uses_native_rename(tmp_path, monkeypatc
     assert calls == [("/test/codex", tmp_path, session_id, "New title")]
 
 
+def test_codex_root_respects_codex_home_env(tmp_path, monkeypatch):
+    custom = tmp_path / "custom-codex"
+    monkeypatch.setenv("CODEX_HOME", str(custom))
+    assert codex._codex_root() == custom
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setattr(codex.Path, "home", classmethod(lambda cls: tmp_path))
+    assert codex._codex_root() == tmp_path / ".codex"
+
+
+def test_codex_find_executable_falls_back_to_local_bin(tmp_path, monkeypatch):
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake_codex = local_bin / "codex"
+    fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_codex.chmod(0o755)
+    monkeypatch.setattr(codex.shutil, "which", lambda _: None)
+    monkeypatch.setattr(codex.Path, "home", classmethod(lambda cls: tmp_path))
+    assert codex._find_codex_executable() == str(fake_codex)
+
+
+def test_codex_set_indexed_title_rpc_and_errors(tmp_path, monkeypatch):
+    import sys
+
+    root = tmp_path / ".codex"
+    root.mkdir()
+    script = tmp_path / "fake_app_server.py"
+    script.write_text(
+        """\
+import json, os, sys
+
+mode = os.environ.get("FAKE_MODE", "ok")
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        print("", flush=True)
+        print("non-json warning line", flush=True)
+        print(json.dumps({"method": "remoteControl/status/changed", "params": {}}), flush=True)
+        home = str(os.environ.get("CODEX_HOME", ""))
+        if mode == "mismatch":
+            home = "/tmp/other-codex-home"
+        print(json.dumps({"id": rid, "result": {"codexHome": home}}), flush=True)
+    elif method == "thread/name/set":
+        if mode == "rpc_error":
+            print(json.dumps({"id": rid, "error": {"message": "thread not found"}}), flush=True)
+        else:
+            p = msg["params"]
+            idx = os.path.join(os.environ["CODEX_HOME"], "session_index.jsonl")
+            with open(idx, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"id": p["threadId"], "thread_name": p["name"]}) + "\\n")
+            print(json.dumps({"id": rid, "result": {}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    real_popen = codex.subprocess.Popen
+
+    def fake_popen(argv, **kw):
+        assert argv[0] == "/fake/codex"
+        return real_popen([sys.executable, str(script), *argv[1:]], **kw)
+
+    monkeypatch.setattr(codex.subprocess, "Popen", fake_popen)
+
+    # Normal path: handles noise/notifications and persists to session_index.jsonl
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    codex._set_indexed_title("/fake/codex", root, "tid-1", "Persisted Title")
+    assert codex._indexed_titles(root / "session_index.jsonl") == {"tid-1": "Persisted Title"}
+
+    # Mismatched codexHome must abort before writing
+    monkeypatch.setenv("FAKE_MODE", "mismatch")
+    with pytest.raises(RuntimeError, match="different session store"):
+        codex._set_indexed_title("/fake/codex", root, "tid-1", "Should Not Write")
+
+    # RPC error surfaces cleanly
+    monkeypatch.setenv("FAKE_MODE", "rpc_error")
+    with pytest.raises(RuntimeError, match="thread not found"):
+        codex._set_indexed_title("/fake/codex", root, "tid-1", "Should Fail")
+
+
 def test_codex_skips_archived(tmp_path, monkeypatch):
     db = tmp_path / "state_5.sqlite"
     con = sqlite3.connect(db)
