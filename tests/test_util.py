@@ -66,6 +66,14 @@ def test_shape_title_trims_and_caps():
     assert util.shape_title("fix bug")[0].isupper()
 
 
+def test_shape_title_keeps_first_line():
+    assert util.shape_title("Fix login\nExtra explanation") == "Fix login"
+    assert util.shape_title("Fix login\r\nExtra explanation") == "Fix login"
+    assert util.shape_title('\n  "fix   login."  \r\nSecond line') == "Fix login"
+    assert util.shape_title('"\nFix login\n"') == "Fix login"
+    assert util.shape_title("   \r\n  ") == ""
+
+
 def test_fmt_dur():
     assert util.fmt_dur(45) == "45s"
     assert util.fmt_dur(300) == "5m"

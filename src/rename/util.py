@@ -237,11 +237,13 @@ def shape_title(raw: str, *, max_len: int = _TITLE_MAX) -> str:
     """Normalise any candidate title into a tidy one-liner."""
     if not raw:
         return ""
-    t = raw.strip().strip("\"'`")
-    # Collapse whitespace and drop surrounding quotes a model might add.
+    t = raw.strip().strip("\"'`").strip()
+    if not t:
+        return ""
+    # Keep only the first line before collapsing whitespace.
+    t = t.splitlines()[0].strip().strip("\"'`")
+    # Collapse whitespace on the kept line.
     t = _WS.sub(" ", t).strip()
-    # Keep only the first line / sentence-ish chunk.
-    t = t.split("\n")[0].strip()
     # Trim trailing punctuation that reads oddly in a title.
     t = t.rstrip(" .。!！?？,，:：;；")
     if len(t) > max_len:
