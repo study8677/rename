@@ -1,10 +1,11 @@
 import argparse
 import json
 import time
+from types import SimpleNamespace
 
 from rename import cli
 from rename.config import Config
-from rename.models import Message, Session
+from rename.models import Message, RenamePlan, Session
 
 
 class FakeAdapter:
@@ -131,3 +132,61 @@ def test_stats_table(capsys, monkeypatch):
     assert rc == 0
     assert "FakeTool" in out
     assert "Total" in out
+
+
+def _stub_list(monkeypatch, plans, now):
+    adapter = FakeAdapter([])
+    engine = SimpleNamespace(plan=lambda: ([(adapter, p) for p in plans], None, None))
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+    monkeypatch.setattr(cli, "_build", lambda cfg: ([adapter], None, None, engine))
+    monkeypatch.setattr(cli.util, "now", lambda: now)
+
+
+def test_list_json_preview(capsys, monkeypatch):
+    now = 1_700_000_000
+    plans = [
+        RenamePlan(
+            Session("fake", "rename-1", "Old title", now - 370, cwd="/example/project"),
+            "rename",
+            new_title="修复部署流程",
+            reason="idle 6m",
+        ),
+        RenamePlan(
+            Session("fake", "skip-2", "Current title", now - 481),
+            "skip",
+            new_title="Current title",
+            reason="already current",
+        ),
+    ]
+    _stub_list(monkeypatch, plans, now)
+
+    assert cli.cmd_list(_args(json=True)) == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {
+            "tool": "fake",
+            "id": "rename-1",
+            "title": "Old title",
+            "proposed_title": "修复部署流程",
+            "action": "rename",
+            "reason": "idle 6m",
+            "idle_seconds": 370,
+            "cwd": "/example/project",
+        },
+        {
+            "tool": "fake",
+            "id": "skip-2",
+            "title": "Current title",
+            "proposed_title": None,
+            "action": "skip",
+            "reason": "already current",
+            "idle_seconds": 481,
+            "cwd": None,
+        },
+    ]
+
+
+def test_list_json_empty_preview(capsys, monkeypatch):
+    _stub_list(monkeypatch, [], 1_700_000_000)
+
+    assert cli.cmd_list(_args(json=True)) == 0
+    assert json.loads(capsys.readouterr().out) == []
