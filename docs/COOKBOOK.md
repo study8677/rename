@@ -34,20 +34,21 @@ of where your hours went.
 
 ## 3. Rename only the sessions inside one project directory
 
-```bash
-rename once --max-age-days 30 \
-  --tool claude-code --tool codex --tool cursor \
-  # only the namer runs against eligible sessions; combine with a wrapper:
-```
-
-Even simpler — filter `rename list --json` by `cwd`, then call
-`rename once --session <id>` for each match:
+Start with a read-only preview to list matching sessions inside the project directory (or its subdirectories), skipping entries without a `cwd` and excluding sibling directories with a shared prefix (such as `/work/payments-api-old`):
 
 ```bash
 PROJ="$HOME/work/payments-api"
 rename list --json \
-  | jq -r ".[] | select(.cwd | startswith(\"$PROJ\")) | .id" \
-  | xargs -I{} rename once --session {}
+  | jq -r --arg dir "$PROJ" '.[] | select(.cwd != null and (.cwd == $dir or (.cwd | startswith($dir + "/")))) | "\(.id)\t\(.cwd)"'
+```
+
+When you are ready to apply changes, explicitly pass the filtered IDs to `rename once --session`:
+
+```bash
+PROJ="$HOME/work/payments-api"
+rename list --json \
+  | jq -r --arg dir "$PROJ" '.[] | select(.cwd != null and (.cwd == $dir or (.cwd | startswith($dir + "/")))) | .id' \
+  | xargs -r -I{} rename once --session {}
 ```
 
 ## 4. Heuristic mode for an instant, free, offline rename pass
