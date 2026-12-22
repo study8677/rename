@@ -6,6 +6,9 @@ All notable changes to this project are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- **Search highlights with Unicode case expansion (#25).** Match positions are
+  mapped back to the original text, so `İstanbul API logs` highlights `API`
+  instead of the characters one position to its left.
 - **Codex sidebar title persistence and refresh (#8, #9).** Codex now prefers
   `session_index.jsonl` for indexed session titles and updates them via the
   Codex App Server (`thread/name/set`) so Codex Desktop and CLI both persist

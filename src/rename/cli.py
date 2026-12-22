@@ -284,20 +284,39 @@ def cmd_uninstall(args) -> int:
     return service.uninstall()
 
 
+def _lower_with_positions(text: str) -> tuple[str, list[int]]:
+    """`text` lowercased, plus the original index of each lowered character.
+
+    Lowercasing can expand one character into several (``"İ".lower() == "i̇"``), so a
+    position found in the lowered string cannot be used on the original directly.
+    The final entry is a sentinel pointing just past the end of `text`.
+    """
+    lowered: list[str] = []
+    positions: list[int] = []
+    for index, char in enumerate(text):
+        low = char.lower()
+        lowered.append(low)
+        positions.extend([index] * len(low))
+    positions.append(len(text))
+    return "".join(lowered), positions
+
+
 def _highlight(text: str, query: str) -> str:
     """Bold-yellow every case-insensitive occurrence of query in text."""
     if not query:
         return text
-    low, q = text.lower(), query.lower()
+    low, positions = _lower_with_positions(text)
+    q = query.lower()
     out, i = [], 0
     while True:
         j = low.find(q, i)
         if j < 0:
-            out.append(text[i:])
+            out.append(text[positions[i] :])
             return "".join(out)
-        out.append(text[i:j])
-        out.append(_c(text[j : j + len(query)], "1;33"))
-        i = j + len(query)
+        start, end = positions[j], positions[j + len(q) - 1] + 1
+        out.append(text[positions[i] : start])
+        out.append(_c(text[start:end], "1;33"))
+        i = j + len(q)
 
 
 def _content_hit(adapter, session, q: str) -> str | None:
