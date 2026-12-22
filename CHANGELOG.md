@@ -6,6 +6,9 @@ All notable changes to this project are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- **Search rejects negative `--days` and `--limit` (#29).** `rename search`
+  now exits with a usage error before any adapter runs; `--days 0` still
+  means all history, and the defaults are unchanged.
 - **Codex sidebar title persistence and refresh (#8, #9).** Codex now prefers
   `session_index.jsonl` for indexed session titles and updates them via the
   Codex App Server (`thread/name/set`) so Codex Desktop and CLI both persist

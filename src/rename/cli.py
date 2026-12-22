@@ -284,6 +284,21 @@ def cmd_uninstall(args) -> int:
     return service.uninstall()
 
 
+def _nonnegative_int(value: str) -> int:
+    """argparse type for counts and lookbacks: a negative value is a usage error.
+
+    ``--limit -1`` used to slice all but the last row, and ``--days -1`` put the
+    cutoff a day in the future, so both are rejected before any adapter runs.
+    """
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return number
+
+
 def _highlight(text: str, query: str) -> str:
     """Bold-yellow every case-insensitive occurrence of query in text."""
     if not query:
@@ -556,9 +571,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="limit to specific tool(s); repeatable",
     )
     psr.add_argument(
-        "--days", type=int, default=90, help="how far back to search (default: 90)"
+        "--days", type=_nonnegative_int, default=90, help="how far back to search (default: 90, 0 = all)"
     )
-    psr.add_argument("--limit", type=int, default=30, help="max results to show")
+    psr.add_argument("--limit", type=_nonnegative_int, default=30, help="max results to show")
     psr.add_argument("--json", action="store_true", help="output JSON instead of a table")
     psr.add_argument("-v", "--verbose", action="store_true", help="verbose logging")
     psr.set_defaults(func=cmd_search)

@@ -3,6 +3,8 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from rename import cli
 from rename.config import Config
 from rename.models import Message, RenamePlan, Session
@@ -103,6 +105,34 @@ def test_search_json_output(capsys, monkeypatch):
     assert data[0]["id"] == "s1"
     assert data[0]["title"] == "Deploy stuff"
     assert data[0]["cwd"] == "/home/me/proj"
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"), [("--days", "-1"), ("--days", "-90"), ("--limit", "-1")]
+)
+def test_search_rejects_negative_values_before_discovery(
+    flag, value, monkeypatch, capsys
+):
+    discovered = []
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: discovered.append(True) or [])
+    with pytest.raises(SystemExit) as exit:
+        cli.main(["search", "deploy", flag, value])
+    assert exit.value.code == 2
+    assert flag in capsys.readouterr().err
+    assert discovered == []
+
+
+def test_search_accepts_zero_days_and_zero_limit(capsys, monkeypatch):
+    now = time.time()
+    sessions = [Session("fake", "s1", "deploy notes", last_active=now)]
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+
+    args = cli.build_parser().parse_args(["search", "deploy", "--days", "0", "--limit", "0"])
+    assert (args.days, args.limit) == (0, 0)
+    assert cli.cmd_search(args) == 0
+    out = capsys.readouterr().out
+    assert "1 match" in out  # --days 0 searched all history
+    assert "deploy notes" not in out  # --limit 0 shows no rows
 
 
 def test_stats_json(capsys, monkeypatch):
