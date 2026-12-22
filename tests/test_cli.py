@@ -132,6 +132,9 @@ def test_stats_table(capsys, monkeypatch):
     assert rc == 0
     assert "FakeTool" in out
     assert "Total" in out
+    assert "additional eligibility rules apply" in out
+    assert "rename list" in out
+    assert "rename will rename these" not in out
 
 
 def _stub_list(monkeypatch, plans, now):
