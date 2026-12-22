@@ -456,8 +456,8 @@ def cmd_stats(args) -> int:
         print(dim(f"  Oldest active: {util.fmt_dur(now - oldest[0])} ago ({oldest[1]})"))
     print(
         dim(
-            f"  Stale = idle ≥ {util.fmt_dur(cfg.idle_seconds)} → rename will "
-            "rename these. Run `rename once` to apply."
+            f"  Stale = idle ≥ {util.fmt_dur(cfg.idle_seconds)} (additional "
+            "eligibility rules apply). Run `rename list` to preview or `rename once` to apply."
         )
     )
     return 0
