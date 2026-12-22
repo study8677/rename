@@ -307,16 +307,22 @@ def _highlight(text: str, query: str) -> str:
         return text
     low, positions = _lower_with_positions(text)
     q = query.lower()
-    out, i = [], 0
+    out, i, done = [], 0, 0
     while True:
         j = low.find(q, i)
         if j < 0:
-            out.append(text[positions[i] :])
+            out.append(text[done:])
             return "".join(out)
-        start, end = positions[j], positions[j + len(q) - 1] + 1
-        out.append(text[positions[i] : start])
-        out.append(_c(text[start:end], "1;33"))
+        # `done` tracks the original text consumed so far: `i` is a position in
+        # the lowered text and can point inside a character's expansion.
+        start = max(positions[j], done)
+        end = positions[j + len(q) - 1] + 1
         i = j + len(q)
+        if end <= done:
+            continue  # the match lies inside text already handled
+        out.append(text[done:start])
+        out.append(_c(text[start:end], "1;33"))
+        done = end
 
 
 def _content_hit(adapter, session, q: str) -> str | None:
