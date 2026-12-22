@@ -288,16 +288,33 @@ def _highlight(text: str, query: str) -> str:
     """Bold-yellow every case-insensitive occurrence of query in text."""
     if not query:
         return text
-    low, q = text.lower(), query.lower()
-    out, i = [], 0
+    q = query.lower()
+    low_parts: list[str] = []
+    index_map: list[int] = []
+    for idx, ch in enumerate(text):
+        lowered = ch.lower()
+        low_parts.append(lowered)
+        index_map.extend([idx] * len(lowered))
+    low = text.lower()
+    if len(low) != len(index_map):
+        low = "".join(low_parts)
+    out: list[str] = []
+    low_pos = 0
+    orig_pos = 0
     while True:
-        j = low.find(q, i)
+        j = low.find(q, low_pos)
         if j < 0:
-            out.append(text[i:])
+            out.append(text[orig_pos:])
             return "".join(out)
-        out.append(text[i:j])
-        out.append(_c(text[j : j + len(query)], "1;33"))
-        i = j + len(query)
+        end = j + len(q)
+        orig_start = index_map[j]
+        orig_end = index_map[end - 1] + 1
+        out.append(text[orig_pos:orig_start])
+        out.append(_c(text[orig_start:orig_end], "1;33"))
+        orig_pos = orig_end
+        low_pos = end
+        while low_pos < len(low) and index_map[low_pos] < orig_pos:
+            low_pos += 1
 
 
 def _content_hit(adapter, session, q: str) -> str | None:
