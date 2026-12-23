@@ -423,12 +423,14 @@ def cmd_stats(args) -> int:
     state.load()
 
     rows: list[dict] = []
+    failures: list[tuple[str, str]] = []
     oldest: tuple[float, str] | None = None
     for adapter in adapters:
         try:
             sessions = adapter.discover(since)
         except Exception as exc:
             util.log(f"{adapter.name}: stats failed: {exc}", level="warn")
+            failures.append((adapter.label, str(exc)))
             continue
         untitled = sum(1 for s in sessions if not (s.title or "").strip())
         stale = sum(1 for s in sessions if s.idle_seconds(now) >= cfg.idle_seconds)
@@ -445,6 +447,16 @@ def cmd_stats(args) -> int:
                 "renamed": state.renamed_count(adapter.name),
             }
         )
+
+    if failures and len(failures) == len(adapters):
+        detail = "; ".join(f"{label}: {err}" for label, err in failures)
+        util.log(
+            "stats failed: every discovery adapter failed "
+            f"({detail}). Check that the tool data directories exist and are readable, "
+            "or run with --verbose for details.",
+            level="error",
+        )
+        return 1
 
     keys = ("sessions", "untitled", "stale", "renamed")
     total = {k: sum(r[k] for r in rows) for k in keys}

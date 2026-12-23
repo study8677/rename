@@ -25,6 +25,17 @@ class FakeAdapter:
         return self._t.get(s.id, [])
 
 
+class FailingAdapter:
+    name = "broken"
+    label = "BrokenTool"
+
+    def discover(self, since):
+        raise RuntimeError("data directory is unreadable")
+
+    def read_transcript(self, s):
+        return []
+
+
 def _args(**kw):
     base = dict(
         query="", content=False, tool=None, days=90, limit=30, verbose=False, json=False
@@ -163,6 +174,41 @@ def test_stats_json(capsys, monkeypatch):
     assert data["total"]["untitled"] == 2
     assert data["total"]["stale"] == 2  # s1 + s3 (idle > 300s)
     assert data["tools"][0]["tool"] == "fake"
+
+
+def test_stats_all_adapters_failing_is_an_error(capsys, monkeypatch):
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FailingAdapter()])
+    rc = cli.cmd_stats(_args(days=0))
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "stats failed" in captured.err
+    assert "data directory is unreadable" in captured.err
+    assert "Total" not in captured.out
+
+
+def test_stats_all_adapters_failing_keeps_json_output_clean(capsys, monkeypatch):
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FailingAdapter()])
+    rc = cli.cmd_stats(_args(days=0, json=True))
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "stats failed" in captured.err
+
+
+def test_stats_partial_failure_keeps_successful_totals(capsys, monkeypatch):
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
+    monkeypatch.setattr(
+        cli, "get_adapters", lambda cfg: [FakeAdapter([]), FailingAdapter()]
+    )
+    rc = cli.cmd_stats(_args(days=0, json=True))
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert rc == 0
+    assert data["total"]["sessions"] == 0
+    assert [t["tool"] for t in data["tools"]] == ["fake"]
+    assert "stats failed" in captured.err
 
 
 def test_stats_table(capsys, monkeypatch):
