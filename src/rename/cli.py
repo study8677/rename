@@ -484,6 +484,19 @@ def _add_common(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("-v", "--verbose", action="store_true", help="verbose logging")
 
 
+def _non_negative_int(value: str) -> int:
+    """Parse a non-negative integer CLI option, rejecting negative values."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(
+            f"--limit must be 0 (unlimited) or a positive integer, got {parsed}"
+        )
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rename",
@@ -497,7 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(pr)
     pr.add_argument("--once", action="store_true", help="single pass, then exit")
     pr.add_argument("--interval", type=int, metavar="SEC", help="seconds between passes")
-    pr.add_argument("--limit", type=int, metavar="N", help="max sessions to rename per pass")
+    pr.add_argument("--limit", type=_non_negative_int, metavar="N", help="max sessions to rename per pass")
     pr.add_argument("--dry-run", action="store_true", help="log changes without writing")
     pr.add_argument(
         "--all", action="store_true", help="with --once: rename ALL eligible sessions now"
@@ -512,7 +525,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     po = sub.add_parser("once", help="single pass, then exit (alias for `run --once`)")
     _add_common(po)
-    po.add_argument("--limit", type=int, metavar="N", help="max sessions to rename")
+    po.add_argument("--limit", type=_non_negative_int, metavar="N", help="max sessions to rename")
     po.add_argument("--dry-run", action="store_true", help="log changes without writing")
     po.add_argument(
         "--all",

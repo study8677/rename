@@ -3,6 +3,8 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from rename import cli
 from rename.config import Config
 from rename.models import Message, RenamePlan, Session
@@ -193,3 +195,25 @@ def test_list_json_empty_preview(capsys, monkeypatch):
 
     assert cli.cmd_list(_args(json=True)) == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+def test_negative_batch_limit_rejected_for_all_run_forms(capsys):
+    parser = cli.build_parser()
+    for argv in (["once", "--limit", "-1"], ["run", "--once", "--limit", "-1"], ["run", "--limit", "-2"]):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(argv)
+        assert exc.value.code == 2
+        assert "--limit must be 0 (unlimited) or a positive integer" in capsys.readouterr().err
+
+
+def test_zero_and_positive_batch_limits_accepted_for_all_run_forms():
+    parser = cli.build_parser()
+    for argv, expected in (
+        (["once", "--limit", "0"], 0),
+        (["run", "--once", "--limit", "0"], 0),
+        (["run", "--limit", "0"], 0),
+        (["once", "--limit", "2"], 2),
+        (["run", "--once", "--limit", "2"], 2),
+        (["run", "--limit", "2"], 2),
+    ):
+        assert parser.parse_args(argv).limit == expected
