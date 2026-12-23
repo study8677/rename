@@ -478,3 +478,29 @@ def test_trunc_match_keeps_late_query_visible():
     assert "deploy" in rendered_late
     assert rendered_late.startswith("…")
     assert len(rendered_late) <= 50
+
+    # 49-char trailing query fits in width 50 with only a leading ellipsis.
+    trailing_49 = "a" * 49
+    rendered_49 = cli.trunc_match("prefix " + trailing_49, trailing_49, 50)
+    assert rendered_49 == "…" + trailing_49
+    assert len(rendered_49) == 50
+
+    # Expanding lowercase prefix (Turkish İ -> i + combining dot) must map back
+    # to original-title offsets so the trailing match stays visible.
+    dotted_prefix = "\u0130" * 50 + "deploy"
+    rendered_unicode = cli.trunc_match(dotted_prefix, "deploy", 50)
+    assert rendered_unicode.endswith("deploy")
+    assert rendered_unicode.startswith("…")
+    assert len(rendered_unicode) == 50
+
+    # Repeated match keeps the first occurrence visible cleanly.
+    repeated = "deploy " + "x" * 60 + " deploy"
+    rendered_repeated = cli.trunc_match(repeated, "deploy", 50)
+    assert rendered_repeated.startswith("deploy ")
+    assert rendered_repeated.endswith("…")
+    assert len(rendered_repeated) == 50
+
+    repeated_late = "a" * 55 + "deploy mid deploy"
+    rendered_repeated_late = cli.trunc_match(repeated_late, "deploy", 50)
+    assert "deploy" in rendered_repeated_late
+    assert len(rendered_repeated_late) <= 50
