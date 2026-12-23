@@ -25,17 +25,6 @@ class FakeAdapter:
         return self._t.get(s.id, [])
 
 
-class FailingAdapter:
-    name = "broken"
-    label = "BrokenTool"
-
-    def discover(self, since):
-        raise RuntimeError("data directory is unreadable")
-
-    def read_transcript(self, s):
-        return []
-
-
 def _args(**kw):
     base = dict(
         query="", content=False, tool=None, days=90, limit=30, verbose=False, json=False
@@ -178,7 +167,8 @@ def test_stats_json(capsys, monkeypatch):
 
 def test_stats_all_adapters_failing_is_an_error(capsys, monkeypatch):
     monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
-    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FailingAdapter()])
+    failing = FailingAdapter("broken", "BrokenTool", "data directory is unreadable")
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [failing])
     rc = cli.cmd_stats(_args(days=0))
     captured = capsys.readouterr()
     assert rc == 1
@@ -189,7 +179,8 @@ def test_stats_all_adapters_failing_is_an_error(capsys, monkeypatch):
 
 def test_stats_all_adapters_failing_keeps_json_output_clean(capsys, monkeypatch):
     monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
-    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FailingAdapter()])
+    failing = FailingAdapter("broken", "BrokenTool", "data directory is unreadable")
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [failing])
     rc = cli.cmd_stats(_args(days=0, json=True))
     captured = capsys.readouterr()
     assert rc == 1
@@ -199,9 +190,8 @@ def test_stats_all_adapters_failing_keeps_json_output_clean(capsys, monkeypatch)
 
 def test_stats_partial_failure_keeps_successful_totals(capsys, monkeypatch):
     monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
-    monkeypatch.setattr(
-        cli, "get_adapters", lambda cfg: [FakeAdapter([]), FailingAdapter()]
-    )
+    failing = FailingAdapter("broken", "BrokenTool", "data directory is unreadable")
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter([]), failing])
     rc = cli.cmd_stats(_args(days=0, json=True))
     captured = capsys.readouterr()
     data = json.loads(captured.out)
@@ -276,6 +266,20 @@ def test_repeated_tool_filters_keep_search_and_stats_unique(
     assert data["total"]["sessions"] == len(expected)
     assert data["total"]["stale"] == len(expected)
     assert created == list(dict.fromkeys(tools)) * 2
+
+
+def test_stats_successful_empty_history_is_not_an_error(capsys, monkeypatch):
+    # A successful discovery that finds nothing must stay a normal empty result,
+    # not the all-adapters-failed error.
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter([])])
+    rc = cli.cmd_stats(_args(days=0, json=True))
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert rc == 0
+    assert len(data["tools"]) == 1
+    assert data["total"]["sessions"] == 0
+    assert "stats failed" not in captured.err
 
 
 def _stub_list(monkeypatch, plans, now):
