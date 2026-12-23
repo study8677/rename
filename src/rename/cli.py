@@ -46,6 +46,26 @@ def trunc(text: str, width: int) -> str:
     return text
 
 
+def trunc_match(text: str, query: str, width: int = 50) -> str:
+    """Truncate ``text`` to ``width`` characters while keeping ``query`` visible."""
+    text = (text or "—").replace("\n", " ")
+    if len(text) <= width or not query:
+        return trunc(text, width)
+    idx = text.lower().find(query.lower())
+    if idx < 0 or idx + len(query) <= width - 1:
+        return trunc(text, width)
+    if len(query) >= width - 2:
+        return "…" + text[idx : idx + max(1, width - 2)] + "…"
+    pad = max(0, (width - 2 - len(query)) // 2)
+    start = max(0, idx - pad)
+    end = start + width - 2
+    if end >= len(text):
+        end = len(text)
+        start = max(0, end - (width - 1))
+        return "…" + text[start:end]
+    return "…" + text[start:end] + "…"
+
+
 # --------------------------------------------------------------------------- #
 # wiring
 # --------------------------------------------------------------------------- #
@@ -399,7 +419,7 @@ def cmd_search(args) -> int:
     for _last_active, label, s, snippet in shown:
         when = util.fmt_dur(s.idle_seconds(now))
         loc = dim("  " + os.path.basename(s.cwd.rstrip("/"))) if s.cwd else ""
-        title = _highlight(trunc(s.title or "—", 50), args.query)
+        title = _highlight(trunc_match(s.title or "—", args.query, 50), args.query)
         print(f"  {label:<12} {when:>5}  {title}{loc}")
         if snippet:
             print(f"               {dim('…')} {_highlight(snippet, args.query)}")

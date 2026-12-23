@@ -463,3 +463,18 @@ def test_zero_and_positive_batch_limits_accepted_for_all_run_forms():
         (["run", "--limit", "2"], 2),
     ):
         assert parser.parse_args(argv).limit == expected
+
+
+def test_trunc_match_keeps_late_query_visible():
+    assert cli.trunc_match("Deploy notes", "deploy", 50) == "Deploy notes"
+
+    near_edge = "a" * 48 + "deploy"
+    rendered_edge = cli.trunc_match(near_edge, "deploy", 50)
+    assert "deploy" in rendered_edge
+    assert len(rendered_edge) <= 50
+
+    late = "x" * 55 + "deploy" + " tail"
+    rendered_late = cli.trunc_match(late, "deploy", 50)
+    assert "deploy" in rendered_late
+    assert rendered_late.startswith("…")
+    assert len(rendered_late) <= 50
