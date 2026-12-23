@@ -3,7 +3,9 @@ import json
 import time
 from types import SimpleNamespace
 
-from rename import cli
+import pytest
+
+from rename import adapters, cli
 from rename.config import Config
 from rename.models import Message, RenamePlan, Session
 
@@ -135,6 +137,58 @@ def test_stats_table(capsys, monkeypatch):
     assert "additional eligibility rules apply" in out
     assert "rename list" in out
     assert "rename will rename these" not in out
+
+
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        (["codex", "codex"], ["codex"]),
+        (["cursor", "codex", "cursor", "aider", "codex"], ["cursor", "codex"]),
+    ],
+)
+def test_repeated_tool_filters_keep_search_and_stats_unique(
+    capsys, monkeypatch, tmp_path, tools, expected
+):
+    now = 1_700_000_000
+    monkeypatch.setattr(cli.util, "now", lambda: now)
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+    monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
+    created = []
+
+    def adapter_class(name, available=True):
+        class SyntheticAdapter(FakeAdapter):
+            def __init__(self):
+                created.append(name)
+                self.name = self.label = name
+                super().__init__([Session(name, f"{name}-1", "Deploy", now - 1000)])
+
+            def available(self):
+                return available
+
+        return SyntheticAdapter
+
+    monkeypatch.setattr(
+        adapters,
+        "_REGISTRY",
+        {
+            "codex": adapter_class("codex"),
+            "cursor": adapter_class("cursor"),
+            "aider": adapter_class("aider", available=False),
+        },
+    )
+    flags = [arg for tool in tools for arg in ("--tool", tool)]
+    assert cli.main(["search", "Deploy", "--json", *flags]) == 0
+    hits = json.loads(capsys.readouterr().out)
+    assert sorted((row["tool"], row["id"]) for row in hits) == sorted(
+        (tool, f"{tool}-1") for tool in expected
+    )
+
+    assert cli.main(["stats", "--json", *flags]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [row["tool"] for row in data["tools"]] == expected
+    assert data["total"]["sessions"] == len(expected)
+    assert data["total"]["stale"] == len(expected)
+    assert created == list(dict.fromkeys(tools)) * 2
 
 
 def _stub_list(monkeypatch, plans, now):

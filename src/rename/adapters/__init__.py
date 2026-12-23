@@ -33,7 +33,7 @@ def all_adapters() -> list[Adapter]:
 def get_adapters(cfg: Config) -> list[Adapter]:
     """Instantiate the configured adapters whose data is present locally."""
     out: list[Adapter] = []
-    for name in cfg.tools:
+    for name in dict.fromkeys(cfg.tools):
         cls = _REGISTRY.get(name)
         if cls is None:
             util.log(f"unknown tool '{name}' in config", level="warn")
