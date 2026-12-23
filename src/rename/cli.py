@@ -48,17 +48,16 @@ def trunc(text: str, width: int) -> str:
 
 def _find_ci_span(text: str, query: str) -> tuple[int, int] | None:
     """Return (start, end) indices in ``text`` for a case-insensitive match of ``query``."""
-    lowered_parts: list[str] = []
-    origins: list[int] = []
-    for i, ch in enumerate(text):
-        low = ch.lower()
-        lowered_parts.append(low)
-        origins.extend([i] * len(low))
-    lowered = "".join(lowered_parts)
+    lowered = text.lower()
     q_low = query.lower()
     pos = lowered.find(q_low)
     if pos < 0:
         return None
+    origins: list[int] = []
+    for i, ch in enumerate(text):
+        origins.extend([i] * len(ch.lower()))
+    if len(origins) != len(lowered):
+        return max(0, min(pos, len(text) - 1)), min(len(text), pos + len(q_low))
     return origins[pos], origins[pos + len(q_low) - 1] + 1
 
 

@@ -493,6 +493,14 @@ def test_trunc_match_keeps_late_query_visible():
     assert rendered_unicode.startswith("…")
     assert len(rendered_unicode) == 50
 
+    # Contextual Greek final sigma lowercases differently over the whole string
+    # ("ΟΣ".lower() == "ος") than per-character ("Ο".lower() + "Σ".lower() == "οσ").
+    sigma_title = "x" * 55 + " \u039f\u03a3"
+    rendered_sigma = cli.trunc_match(sigma_title, "\u039f\u03a3", 50)
+    assert rendered_sigma.endswith(" \u039f\u03a3")
+    assert rendered_sigma.startswith("…")
+    assert len(rendered_sigma) == 50
+
     # Repeated match keeps the first occurrence visible cleanly.
     repeated = "deploy " + "x" * 60 + " deploy"
     rendered_repeated = cli.trunc_match(repeated, "deploy", 50)
