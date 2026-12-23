@@ -287,18 +287,24 @@ def cmd_uninstall(args) -> int:
 def _lower_with_positions(text: str) -> tuple[str, list[int]]:
     """`text` lowercased, plus the original index of each lowered character.
 
-    Lowercasing can expand one character into several (``"İ".lower() == "i̇"``), so a
+    Lowercasing is context-sensitive (``"ΟΣ".lower() == "ος"`` ends in a final
+    sigma), so it must run on the whole string, never one character at a time.
+    It can also expand one character into several (``"İ".lower() == "i̇"``), so a
     position found in the lowered string cannot be used on the original directly.
+    Context-sensitive rules only swap in equal-length characters, so the
+    per-character lengths still add up to ``len(lowered)``.
     The final entry is a sentinel pointing just past the end of `text`.
     """
-    lowered: list[str] = []
+    lowered = text.lower()
     positions: list[int] = []
     for index, char in enumerate(text):
-        low = char.lower()
-        lowered.append(low)
-        positions.extend([index] * len(low))
+        positions.extend([index] * len(char.lower()))
+    if len(positions) != len(lowered):
+        # Defensive: no casing rule changes length today, but if one ever did
+        # the map would misalign, so fall back to per-character lowercasing.
+        lowered = "".join(char.lower() for char in text)
     positions.append(len(text))
-    return "".join(lowered), positions
+    return lowered, positions
 
 
 def _highlight(text: str, query: str) -> str:
