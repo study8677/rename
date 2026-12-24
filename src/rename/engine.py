@@ -102,6 +102,36 @@ class Engine:
             fields["content_sig"] = sig
         self.state.update(adapter.name, s.id, **fields)
 
+    def _retry_ready(self, adapter: Adapter, s: Session, now_ts: float) -> bool:
+        """False while a session still cools down after an empty naming attempt.
+
+        Without this, a session whose namer keeps returning nothing stays the
+        most-recent candidate forever and fills every bounded batch, so older
+        eligible sessions are never reached.
+        """
+        cooldown = self.cfg.namer_retry_seconds
+        if cooldown <= 0:
+            return True
+        prev = self.state.get(adapter.name, s.id)
+        if not prev:
+            return True
+        missed_ts = prev.get("last_miss_ts")
+        if not isinstance(missed_ts, (int, float)):
+            return True
+        return now_ts >= float(missed_ts) + cooldown
+
+    def _record_namer_miss(self, adapter: Adapter, s: Session, now_ts: float) -> None:
+        """Back off a session whose naming attempt produced nothing."""
+        prev = self.state.get(adapter.name, s.id) or {}
+        misses = prev.get("namer_misses")
+        misses = misses + 1 if isinstance(misses, int) else 1
+        if self.cfg.dry_run:
+            return
+        self.state.update(
+            adapter.name, s.id,
+            namer_misses=misses, last_miss_ts=now_ts, last_seen=now_ts,
+        )
+
     # -- planning (used by `rename list` for preview) --------------------- #
     def _plan_one(
         self,
@@ -260,6 +290,8 @@ class Engine:
                     self._record_skip(adapter, s, status, sig, now_ts)
 
         candidates.sort(key=lambda c: c[1].last_active, reverse=True)
+        # Sessions that just came back empty hand their slot to older work.
+        candidates = [c for c in candidates if self._retry_ready(c[0], c[1], now_ts)]
         total = len(candidates)
         if limit:
             candidates = candidates[:limit]
@@ -276,16 +308,18 @@ class Engine:
             try:
                 title = self._name(adapter, s, msgs)
             except Exception as exc:
+                self._record_namer_miss(adapter, s, now_ts)
                 util.log(f"{adapter.name}: naming {s.short_id} failed: {exc}", level="warn")
                 continue
             if not title:
-                continue  # transient namer miss — retry next pass
+                self._record_namer_miss(adapter, s, now_ts)
+                continue  # transient namer miss — retried after a short cooldown
             if s.title and title.casefold() == s.title.casefold():
                 if not self.cfg.dry_run:
                     self.state.update(
                         adapter.name, s.id,
                         content_sig=sig, seen_active=s.last_active,
-                        title=title, last_seen=now_ts,
+                        title=title, last_seen=now_ts, namer_misses=0,
                     )
                 continue
             if self.cfg.dry_run:
@@ -300,6 +334,7 @@ class Engine:
                 adapter.name, s.id,
                 content_sig=sig, seen_active=s.last_active,
                 title=title, renamed_at=now_ts, last_seen=now_ts,
+                namer_misses=0,
             )
             renamed += 1
             tag = f"[{i}/{len(candidates)}] " if progress else ""

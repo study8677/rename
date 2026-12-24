@@ -302,6 +302,7 @@ rename-gui
 idle_seconds = 300          # 空闲 5 分钟后改名
 poll_seconds = 60           # 每分钟扫一次
 batch_size = 25             # 每次扫描最多改 N 个（0 = 不限）
+namer_retry_seconds = 300   # 取名失败后先跳过该会话多久（0 = 下次就重试）
 tools = ["claude-code", "codex", "cursor"]
 namer = "heuristic"         # heuristic | claude | codex | anthropic | openai
 max_age_days = 7            # 忽略超过一周未活动的会话

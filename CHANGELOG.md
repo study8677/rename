@@ -6,6 +6,11 @@ All notable changes to this project are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- **An unnameable session no longer starves the batch (#47).** When the namer
+  returned no title, the session stayed the most-recent candidate and refilled
+  every bounded pass, so older eligible sessions were never renamed. A miss now
+  starts a bounded cooldown (`namer_retry_seconds`, default 300) after which the
+  session is retried.
 - **Codex sidebar title persistence and refresh (#8, #9).** Codex now prefers
   `session_index.jsonl` for indexed session titles and updates them via the
   Codex App Server (`thread/name/set`) so Codex Desktop and CLI both persist

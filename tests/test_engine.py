@@ -236,6 +236,100 @@ def test_batch_size_caps_renames_per_pass(tmp_path):
     assert renamed == 3
 
 
+class _SelectiveNamer(Namer):
+    """Returns no title for sessions whose user text matches `mute`."""
+
+    name = "fake"
+
+    def __init__(self, mute="newer", title="Fresh"):
+        self.mute = mute
+        self.title = title
+        self.calls: list[str] = []
+
+    def generate(self, messages, *, old_title=None, cwd=None, tool=None):
+        text = messages[0].text
+        self.calls.append(text)
+        if self.mute and self.mute in text:
+            return ""
+        return self.title
+
+
+def _two_idle_sessions():
+    now = time.time()
+    sessions = [
+        Session("fake", "newer", "Old newer", last_active=now - 600),
+        Session("fake", "older", "Old older", last_active=now - 900),
+    ]
+    transcripts = {
+        "newer": [Message("user", "newer task")],
+        "older": [Message("user", "older task")],
+    }
+    return sessions, transcripts
+
+
+def test_empty_namer_title_does_not_starve_older_candidates(tmp_path):
+    """A session whose namer keeps returning nothing must not hold the batch
+    forever: the next pass has to reach the older candidate."""
+    sessions, transcripts = _two_idle_sessions()
+    adapter = FakeAdapter(sessions, transcripts)
+    namer = _SelectiveNamer()
+    eng = _engine(tmp_path, adapter, namer, batch_size=1)
+
+    renamed, total = eng.tick()
+    assert (renamed, total) == (0, 2)
+    assert adapter.writes == []
+    assert namer.calls == ["newer task"]
+
+    renamed, total = eng.tick()
+    assert renamed == 1
+    assert adapter.writes == [("older", "Fresh")]
+    assert namer.calls == ["newer task", "older task"]
+
+
+def test_empty_namer_title_is_retried_after_cooldown(tmp_path):
+    """The cooldown delays a failed session; it never drops it for good."""
+    sessions, transcripts = _two_idle_sessions()
+    adapter = FakeAdapter(sessions, transcripts)
+    namer = _SelectiveNamer()
+    eng = _engine(tmp_path, adapter, namer, batch_size=1)
+
+    eng.tick()  # newer misses and cools down
+    eng.tick()  # older gets renamed
+    namer.mute = ""  # namer recovers
+    eng.cfg.namer_retry_seconds = 0  # cooldown elapsed
+
+    renamed, total = eng.tick()
+    assert (renamed, total) == (1, 1)
+    assert ("newer", "Fresh") in adapter.writes
+
+
+def test_namer_exception_does_not_starve_older_candidates(tmp_path):
+    """A namer that raises is backed off exactly like an empty title."""
+
+    class RaisingNamer(Namer):
+        name = "fake"
+
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def generate(self, messages, *, old_title=None, cwd=None, tool=None):
+            text = messages[0].text
+            self.calls.append(text)
+            if "newer" in text:
+                raise RuntimeError("namer boom")
+            return "Fresh"
+
+    sessions, transcripts = _two_idle_sessions()
+    adapter = FakeAdapter(sessions, transcripts)
+    namer = RaisingNamer()
+    eng = _engine(tmp_path, adapter, namer, batch_size=1)
+
+    assert eng.tick() == (0, 2)
+    assert adapter.writes == []
+    assert eng.tick() == (1, 1)
+    assert adapter.writes == [("older", "Fresh")]
+
+
 def test_end_to_end_real_claude_adapter(tmp_path, monkeypatch):
     """Full path: real ClaudeCodeAdapter + real Engine + real file I/O."""
     import json
