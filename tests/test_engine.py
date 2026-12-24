@@ -303,6 +303,24 @@ def test_empty_namer_title_is_retried_after_cooldown(tmp_path):
     assert ("newer", "Fresh") in adapter.writes
 
 
+def test_cooldown_expires_on_its_own(tmp_path):
+    """A miss older than the cooldown is eligible again without a config change."""
+    sessions, transcripts = _two_idle_sessions()
+    adapter = FakeAdapter(sessions, transcripts)
+    namer = _SelectiveNamer()
+    eng = _engine(tmp_path, adapter, namer, batch_size=1)
+
+    eng.tick()  # newer misses and cools down
+    entry = eng.state.get("fake", "newer")
+    cooldown = getattr(eng.cfg, "namer_retry_seconds", 300)
+    entry["last_miss_ts"] = time.time() - cooldown - 1
+    namer.mute = ""
+
+    renamed, _ = eng.tick()
+    assert renamed == 1
+    assert adapter.writes == [("newer", "Fresh")]
+
+
 def test_namer_exception_does_not_starve_older_candidates(tmp_path):
     """A namer that raises is backed off exactly like an empty title."""
 
