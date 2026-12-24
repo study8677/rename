@@ -493,6 +493,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-V", "--version", action="version", version=f"rename {__version__}")
     sub = p.add_subparsers(dest="cmd")
 
+    historical_help = (
+        "also include sessions that existed before rename's first run; "
+        "ignores --max-age-days and the batch cap, but keeps the idle threshold "
+        "(add --all for idle 0)"
+    )
     pr = sub.add_parser("run", help="run the renamer (daemon by default)")
     _add_common(pr)
     pr.add_argument("--once", action="store_true", help="single pass, then exit")
@@ -505,8 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument(
         "--historical",
         action="store_true",
-        help="also include sessions that existed before rename's first run "
-        "(by default the daemon only touches conversations active after install)",
+        help="with --once: " + historical_help,
     )
     pr.set_defaults(func=cmd_run)
 
@@ -522,10 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument(
         "--historical",
         action="store_true",
-        help="also include sessions that existed before rename's first run; "
-        "implies --all and ignores --max-age-days. Use this to opt-in to "
-        "renaming your entire chat history (the GUI's 'Rename historical "
-        "sessions' button does the same thing).",
+        help=historical_help,
     )
     po.add_argument(
         "--session",
@@ -616,6 +617,15 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(args, "cmd", None):
         parser.print_help()
         return 0
+    if args.cmd == "run" and not args.once and (args.historical or args.all):
+        flags = " ".join(
+            flag for flag, enabled in (("--historical", args.historical), ("--all", args.all))
+            if enabled
+        )
+        parser.error(
+            f"{flags} can only be used for a single pass; use `rename once {flags}` "
+            "or add --once to rename run"
+        )
     for attr, default in _DEFAULTS.items():
         if not hasattr(args, attr):
             setattr(args, attr, default)
