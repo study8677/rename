@@ -505,8 +505,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument(
         "--historical",
         action="store_true",
-        help="also include sessions that existed before rename's first run "
-        "(by default the daemon only touches conversations active after install)",
+        help="with --once: include sessions that existed before rename's first run; "
+        "ignore age and batch limits, but keep the normal idle threshold "
+        "unless --all is given",
     )
     pr.set_defaults(func=cmd_run)
 
@@ -523,9 +524,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--historical",
         action="store_true",
         help="also include sessions that existed before rename's first run; "
-        "implies --all and ignores --max-age-days. Use this to opt-in to "
-        "renaming your entire chat history (the GUI's 'Rename historical "
-        "sessions' button does the same thing).",
+        "ignore age and batch limits, but keep the normal idle threshold "
+        "unless --all is given",
     )
     po.add_argument(
         "--session",
@@ -619,6 +619,8 @@ def main(argv: list[str] | None = None) -> int:
     for attr, default in _DEFAULTS.items():
         if not hasattr(args, attr):
             setattr(args, attr, default)
+    if args.cmd == "run" and args.historical and not args.once:
+        parser.error("--historical requires a one-shot run; use rename once --historical")
     return args.func(args) or 0
 
 

@@ -3,6 +3,8 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from rename import cli
 from rename.config import Config
 from rename.models import Message, RenamePlan, Session
@@ -193,3 +195,57 @@ def test_list_json_empty_preview(capsys, monkeypatch):
 
     assert cli.cmd_list(_args(json=True)) == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+def test_run_historical_requires_one_shot(capsys, monkeypatch):
+    def no_config():
+        pytest.fail("invalid CLI combination must not reach config setup")
+
+    monkeypatch.setattr(cli.config_mod, "ensure_default", no_config)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--historical"])
+    assert exc.value.code == 2
+    assert "rename once --historical" in capsys.readouterr().err
+
+
+def test_historical_flag_dispatch(capsys, monkeypatch):
+    calls = []
+
+    def build(cfg):
+        def tick(**kwargs):
+            calls.append(("once", cfg.idle_seconds, kwargs))
+            return (0, 0)
+
+        def run_forever():
+            calls.append(("daemon", cfg.idle_seconds, None))
+
+        engine = SimpleNamespace(tick=tick, run_forever=run_forever)
+        return [object()], SimpleNamespace(name="heuristic"), None, engine
+
+    monkeypatch.setattr(cli.config_mod, "ensure_default", lambda: None)
+    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(idle_seconds=300))
+    monkeypatch.setattr(cli, "_build", build)
+    assert cli.main(["run", "--dry-run"]) == 0
+    assert calls.pop() == ("daemon", 300, None)
+    for args, idle in (
+        (["run", "--once", "--historical"], 300),
+        (["once", "--historical"], 300),
+        (["once", "--historical", "--all"], 0),
+        (["once", "--historical", "--idle", "42"], 42),
+    ):
+        assert cli.main(args + ["--dry-run"]) == 0
+        mode, effective_idle, kwargs = calls.pop()
+        assert mode == "once"
+        assert effective_idle == idle
+        assert kwargs["include_historical"] is True
+        assert kwargs["limit"] == 0
+
+
+def test_historical_help_describes_idle_gate(capsys):
+    for subcommand in ("run", "once"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main([subcommand, "--help"])
+        assert exc.value.code == 0
+        out = " ".join(capsys.readouterr().out.split())
+        assert "idle threshold" in out[out.index("--historical", out.index("options:")):]
+        assert "implies --all" not in out
