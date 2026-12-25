@@ -120,6 +120,19 @@ class Engine:
             return True
         return now_ts >= float(missed_ts) + cooldown
 
+    def _has_missed(self, adapter: Adapter, s: Session) -> bool:
+        """True once an attempt on this session has come back empty (or raised).
+
+        Used to rank never-attempted candidates ahead of ones we are already
+        retrying, so a bounded batch cannot starve older work by cycling
+        through the same failing newer sessions.
+        """
+        prev = self.state.get(adapter.name, s.id)
+        if not prev:
+            return False
+        misses = prev.get("namer_misses")
+        return isinstance(misses, int) and misses > 0
+
     def _record_namer_miss(self, adapter: Adapter, s: Session, now_ts: float) -> None:
         """Back off a session whose naming attempt produced nothing."""
         prev = self.state.get(adapter.name, s.id) or {}
@@ -289,9 +302,15 @@ class Engine:
                 elif not self.cfg.dry_run:
                     self._record_skip(adapter, s, status, sig, now_ts)
 
-        candidates.sort(key=lambda c: c[1].last_active, reverse=True)
         # Sessions that just came back empty hand their slot to older work.
         candidates = [c for c in candidates if self._retry_ready(c[0], c[1], now_ts)]
+        # Never-attempted candidates go ahead of ones already being retried, so a
+        # bounded batch reaches older work that has not had a turn yet rather than
+        # cycling through the same failing newer sessions. Within each group,
+        # most-recent first.
+        candidates.sort(
+            key=lambda c: (self._has_missed(c[0], c[1]), -c[1].last_active)
+        )
         total = len(candidates)
         if limit:
             candidates = candidates[:limit]

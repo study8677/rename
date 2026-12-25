@@ -316,9 +316,13 @@ def test_cooldown_expires_on_its_own(tmp_path):
     entry["last_miss_ts"] = time.time() - cooldown - 1
     namer.mute = ""
 
+    # The never-attempted older session gets its turn first...
+    eng.tick()
+    assert adapter.writes == [("older", "Fresh")]
+    # ...and the cooled-down session is still retried, not dropped.
     renamed, _ = eng.tick()
     assert renamed == 1
-    assert adapter.writes == [("newer", "Fresh")]
+    assert ("newer", "Fresh") in adapter.writes
 
 
 def test_namer_exception_does_not_starve_older_candidates(tmp_path):
@@ -346,6 +350,44 @@ def test_namer_exception_does_not_starve_older_candidates(tmp_path):
     assert adapter.writes == []
     assert eng.tick() == (1, 1)
     assert adapter.writes == [("older", "Fresh")]
+
+
+def test_five_failing_sessions_do_not_starve_older_candidate(tmp_path, monkeypatch):
+    """Several failing newer sessions must not cycle forever ahead of an older
+    never-attempted candidate.
+
+    With batch_size=1 and the default cooldown, five newer sessions that always
+    return an empty title used to refill the single slot every pass, so an older
+    session that could be named was never tried. A never-attempted candidate now
+    takes its turn ahead of ones already being retried."""
+    import rename.util as util
+
+    base = 1_000_000.0
+    clock = {"t": base}
+    monkeypatch.setattr(util, "now", lambda: clock["t"])
+
+    sessions = [
+        Session("fake", f"f{i}", f"Old f{i}", last_active=base - 600 - i)
+        for i in range(1, 6)
+    ]
+    sessions.append(Session("fake", "target", "Old target", last_active=base - 900))
+    transcripts = {f"f{i}": [Message("user", f"fail{i} task")] for i in range(1, 6)}
+    transcripts["target"] = [Message("user", "target task")]
+
+    adapter = FakeAdapter(sessions, transcripts)
+    namer = _SelectiveNamer(mute="fail")
+    eng = _engine(tmp_path, adapter, namer, batch_size=1)
+
+    for _ in range(15):
+        before = len(namer.calls)
+        eng.tick()
+        assert len(namer.calls) - before <= 1  # per-pass call limit preserved
+        if adapter.writes:
+            break
+        clock["t"] += eng.cfg.poll_seconds
+
+    assert ("target", "Fresh") in adapter.writes
+    assert "target task" in namer.calls
 
 
 def test_end_to_end_real_claude_adapter(tmp_path, monkeypatch):
