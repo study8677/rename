@@ -344,10 +344,12 @@ def cmd_search(args) -> int:
     since = util.now() - args.days * 86400 if args.days else 0.0
     now = util.now()
     hits: list[tuple] = []  # (last_active, label, session, snippet)
+    failed: list[str] = []
     for adapter in adapters:
         try:
             sessions = adapter.discover(since)
         except Exception as exc:
+            failed.append(adapter.name)
             util.log(f"{adapter.name}: search failed: {exc}", level="warn")
             continue
         for s in sessions:
@@ -357,6 +359,15 @@ def cmd_search(args) -> int:
                 snippet = _content_hit(adapter, s, q)
                 if snippet:
                     hits.append((s.last_active, adapter.label, s, snippet))
+
+    if len(failed) == len(adapters):
+        util.log(
+            f"session discovery failed for all tools ({', '.join(failed)}); "
+            "check the warnings above and verify tool data access and permissions.",
+            level="error",
+        )
+        return 1
+
     hits.sort(key=lambda h: h[0], reverse=True)
 
     if getattr(args, "json", False):
