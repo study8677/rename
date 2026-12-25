@@ -105,6 +105,47 @@ def test_search_json_output(capsys, monkeypatch):
     assert data[0]["cwd"] == "/home/me/proj"
 
 
+def test_highlight_alignment_ascii_unicode_repeated_and_empty(monkeypatch):
+    monkeypatch.setattr(cli, "_c", lambda s, code: f"[{s}]")
+
+    assert cli._highlight("Istanbul API logs", "API") == "Istanbul [API] logs"
+    assert cli._highlight("İstanbul API logs", "API") == "İstanbul [API] logs"
+    assert (
+        cli._highlight("İstanbul API and İzmir api", "API")
+        == "İstanbul [API] and İzmir [api]"
+    )
+    assert cli._highlight("İstanbul APIAPI", "api") == "İstanbul [API][API]"
+    assert cli._highlight("İstanbul İzmir", "İ") == "[İ]stanbul [İ]zmir"
+    assert cli._highlight("İstanbul", "i") == "[İ]stanbul"
+    assert cli._highlight("İstanbul API logs", "") == "İstanbul API logs"
+    assert cli._highlight("İstanbul API logs", "zzz") == "İstanbul API logs"
+
+
+def test_highlight_preserves_unstyled_and_ansi_tty(monkeypatch):
+    monkeypatch.setattr(cli, "_tty", lambda: False)
+    assert cli._highlight("İstanbul API logs", "API") == "İstanbul API logs"
+    assert cli._highlight("İstanbul", "i") == "İstanbul"
+
+    monkeypatch.setattr(cli, "_tty", lambda: True)
+    assert cli._highlight("İstanbul API logs", "API") == "İstanbul \033[1;33mAPI\033[0m logs"
+
+
+def test_search_unicode_prefix_highlight_and_json(capsys, monkeypatch):
+    now = time.time()
+    sessions = [Session("fake", "s1", "İstanbul API logs", last_active=now)]
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+
+    monkeypatch.setattr(cli, "_tty", lambda: True)
+    assert cli.cmd_search(_args(query="API")) == 0
+    out = capsys.readouterr().out
+    assert "İstanbul \033[1;33mAPI\033[0m logs" in out
+
+    assert cli.cmd_search(_args(query="API", json=True)) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert len(data) == 1
+    assert data[0]["title"] == "İstanbul API logs"
+
+
 def test_stats_json(capsys, monkeypatch):
     now = time.time()
     sessions = [
