@@ -1,3 +1,5 @@
+import pytest
+
 from rename.models import Message
 from rename.namers.heuristic import HeuristicNamer
 
@@ -20,6 +22,18 @@ def test_strips_leading_slash_command():
     title = namer.generate(msgs)
     assert not title.startswith("/")
     assert "dashboard" in title.lower()
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("Fix app.ts startup crash", "Fix app.ts startup crash"),
+    ("Fix app.css spacing", "Fix app.css spacing"),
+    ("Please update Node.js dependencies.", "update Node.js dependencies"),
+    ("Upgrade Python 3.12.1 packages", "Upgrade Python 3.12.1 packages"),
+    ("Fix startup. Add regression coverage", "Fix startup"),
+    ("修复 app.ts。补充测试", "修复 app.ts"),
+])
+def test_internal_periods_and_clause_boundaries(message, expected):
+    assert namer.generate([Message("user", message)]) == expected
 
 
 def test_ignores_noise_only_session():
