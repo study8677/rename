@@ -306,7 +306,9 @@ class Engine:
             util.log(f"{tag}{adapter.name} {s.short_id}: {s.title!r} → {title!r}")
 
         if not self.cfg.dry_run:
-            self.state.prune(alive, healthy)
+            # A targeted pass only tracks the selected sessions in alive.
+            if session_filter is None:
+                self.state.prune(alive, healthy)
             self.state.save()
         return renamed, total
 

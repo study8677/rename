@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- Reject `run --historical` and `run --all` without `--once` instead of silently
+  ignoring the flags; clarify that historical mode retains the idle threshold unless `--all` is set.
 - **Codex sidebar title persistence and refresh (#8, #9).** Codex now prefers
   `session_index.jsonl` for indexed session titles and updates them via the
   Codex App Server (`thread/name/set`) so Codex Desktop and CLI both persist

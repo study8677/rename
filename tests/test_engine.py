@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 from rename.adapters.base import Adapter
 from rename.config import Config
 from rename.engine import Engine
@@ -169,6 +171,30 @@ def test_dry_run_writes_nothing(tmp_path):
     renamed, _ = eng.tick()
     assert renamed == 0
     assert adapter.writes == []
+
+
+@pytest.mark.parametrize(
+    ("session_filter", "expected"),
+    [(None, {"s1", "s2"}), ({"s1"}, {"s1"}), ({"missing"}, set()), (set(), set())],
+)
+def test_session_filter_preserves_unrelated_history(tmp_path, session_filter, expected):
+    sessions = [_idle_session("s1"), _idle_session("s2")]
+    adapter = FakeAdapter(sessions, {s.id: TRANSCRIPT["s1"] for s in sessions})
+    eng = _engine(tmp_path, adapter, FakeNamer())
+    for sid in ("s1", "s2", "gone"):
+        eng.state.update("fake", sid, title="Old", renamed_at=1)
+
+    eng.tick(session_filter=session_filter)
+
+    assert {sid for sid, _ in adapter.writes} == expected
+    saved = StateStore(eng.state.path)
+    for s in sessions:
+        entry = saved.get("fake", s.id)
+        if s.id in expected:
+            assert entry["title"] == "Generated Title"
+        else:
+            assert entry == {"title": "Old", "renamed_at": 1}
+    assert (saved.get("fake", "gone") is None) == (session_filter is None)
 
 
 def test_discover_failure_preserves_state(tmp_path):
