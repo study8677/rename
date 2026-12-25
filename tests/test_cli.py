@@ -327,3 +327,55 @@ def test_search_content_reads_transcripts_only_for_title_misses(capsys, monkeypa
     assert adapter.reads == ["s2"]
     assert payload["s1"]["snippet"] is None
     assert "deploy postgres" in payload["s2"]["snippet"]
+
+
+@pytest.mark.parametrize("command", [["list"], ["search", "deploy"], ["stats"]])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_no_adapters_json_diagnostic(capsys, monkeypatch, tmp_path, command, verbose):
+    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(namer="heuristic"))
+    monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
+
+    def unavailable(cfg):
+        cli.util.log("aider: no local data found, skipping", level="debug")
+        return []
+
+    monkeypatch.setattr(cli, "get_adapters", unavailable)
+    try:
+        flags = ["--verbose"] if verbose else []
+        assert cli.main([*command, "--json", *flags]) == 1
+        streams = capsys.readouterr()
+        assert streams.out == ""
+        assert streams.err.endswith(
+            "No supported tools found (configured: claude-code, codex, cursor, "
+            "antigravity, continue, zed, windsurf, aider).\n"
+        )
+        assert ("no local data found" in streams.err) is verbose
+    finally:
+        cli.util.set_verbose(False)
+
+
+@pytest.mark.parametrize("command", [["list"], ["search", "deploy"], ["stats"]])
+def test_no_adapters_text_diagnostic(capsys, monkeypatch, tmp_path, command):
+    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(namer="heuristic"))
+    monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [])
+    assert cli.main([*command, "--tool", "aider"]) == 1
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    assert streams.out == "No supported tools found (configured: aider).\n"
+
+
+def test_empty_success_json_search_and_stats(capsys, monkeypatch, tmp_path):
+    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(namer="heuristic"))
+    monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter([])])
+    assert cli.main(["search", "deploy", "--json"]) == 0
+    streams = capsys.readouterr()
+    assert json.loads(streams.out) == []
+    assert streams.err == ""
+    assert cli.main(["stats", "--json"]) == 0
+    streams = capsys.readouterr()
+    assert json.loads(streams.out)["total"] == {
+        "sessions": 0, "untitled": 0, "stale": 0, "renamed": 0
+    }
+    assert streams.err == ""
