@@ -193,3 +193,42 @@ def test_list_json_empty_preview(capsys, monkeypatch):
 
     assert cli.cmd_list(_args(json=True)) == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+
+def test_search_content_reads_transcripts_only_for_title_misses(capsys, monkeypatch):
+    class RecordingAdapter(FakeAdapter):
+        def __init__(self, sessions, transcripts):
+            super().__init__(sessions, transcripts)
+            self.reads = []
+
+        def read_transcript(self, s):
+            self.reads.append(s.id)
+            return super().read_transcript(s)
+
+    now = time.time()
+    sessions = [
+        Session("fake", "s1", "Fix the deploy script", last_active=now - 100),
+        Session("fake", "s2", "Add dark mode toggle", last_active=now - 200),
+    ]
+    transcripts = {
+        "s1": [Message("user", "deploy notes for the title match")],
+        "s2": [Message("user", "we should deploy postgres on friday")],
+    }
+    adapter = RecordingAdapter(sessions, transcripts)
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [adapter])
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+
+    rc = cli.cmd_search(_args(query="deploy", json=True))
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert adapter.reads == []
+    assert [row["id"] for row in payload] == ["s1"]
+    assert payload[0]["snippet"] is None
+
+    rc = cli.cmd_search(_args(query="deploy", content=True, json=True))
+    payload = {row["id"]: row for row in json.loads(capsys.readouterr().out)}
+    assert rc == 0
+    assert adapter.reads == ["s2"]
+    assert payload["s1"]["snippet"] is None
+    assert "deploy postgres" in payload["s2"]["snippet"]
