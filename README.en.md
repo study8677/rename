@@ -160,8 +160,9 @@ sessions"** button with confirm + dry-run, and the CLI mirror is:
 
 ```bash
 rename once                          # latest batch only (default behaviour)
-rename once --historical --dry-run   # preview every pre-install chat
-rename once --historical             # rename the whole backlog (ignores max-age & batch cap)
+rename once --historical --dry-run   # preview eligible sessions, including pre-install chats
+rename once --historical             # ignore max-age & batch cap, keep the idle threshold
+rename once --historical --all       # also set idle threshold to 0 (like the dashboard)
 rename once --session <id>           # force-rename one specific session
 ```
 
@@ -402,6 +403,8 @@ Nothing automatic. First run records a baseline timestamp; the background daemon
 only renames sessions that become active *after* that. If you want your backlog
 processed too, hit **"Rename historical sessions"** in the dashboard or run
 `rename once --historical --dry-run` to preview, then drop `--dry-run`.
+This keeps the configured idle threshold; add `--all` to match the dashboard's
+zero-idle pass. Both flags require a one-shot command (`once` or `run --once`).
 
 ## Contributing
 
