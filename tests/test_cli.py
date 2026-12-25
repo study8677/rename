@@ -3,7 +3,9 @@ import json
 import time
 from types import SimpleNamespace
 
-from rename import cli
+import pytest
+
+from rename import adapters, cli
 from rename.config import Config
 from rename.models import Message, RenamePlan, Session
 
@@ -105,6 +107,47 @@ def test_search_json_output(capsys, monkeypatch):
     assert data[0]["cwd"] == "/home/me/proj"
 
 
+def test_highlight_alignment_ascii_unicode_repeated_and_empty(monkeypatch):
+    monkeypatch.setattr(cli, "_c", lambda s, code: f"[{s}]")
+
+    assert cli._highlight("Istanbul API logs", "API") == "Istanbul [API] logs"
+    assert cli._highlight("İstanbul API logs", "API") == "İstanbul [API] logs"
+    assert (
+        cli._highlight("İstanbul API and İzmir api", "API")
+        == "İstanbul [API] and İzmir [api]"
+    )
+    assert cli._highlight("İstanbul APIAPI", "api") == "İstanbul [API][API]"
+    assert cli._highlight("İstanbul İzmir", "İ") == "[İ]stanbul [İ]zmir"
+    assert cli._highlight("İstanbul", "i") == "[İ]stanbul"
+    assert cli._highlight("İstanbul API logs", "") == "İstanbul API logs"
+    assert cli._highlight("İstanbul API logs", "zzz") == "İstanbul API logs"
+
+
+def test_highlight_preserves_unstyled_and_ansi_tty(monkeypatch):
+    monkeypatch.setattr(cli, "_tty", lambda: False)
+    assert cli._highlight("İstanbul API logs", "API") == "İstanbul API logs"
+    assert cli._highlight("İstanbul", "i") == "İstanbul"
+
+    monkeypatch.setattr(cli, "_tty", lambda: True)
+    assert cli._highlight("İstanbul API logs", "API") == "İstanbul \033[1;33mAPI\033[0m logs"
+
+
+def test_search_unicode_prefix_highlight_and_json(capsys, monkeypatch):
+    now = time.time()
+    sessions = [Session("fake", "s1", "İstanbul API logs", last_active=now)]
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+
+    monkeypatch.setattr(cli, "_tty", lambda: True)
+    assert cli.cmd_search(_args(query="API")) == 0
+    out = capsys.readouterr().out
+    assert "İstanbul \033[1;33mAPI\033[0m logs" in out
+
+    assert cli.cmd_search(_args(query="API", json=True)) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert len(data) == 1
+    assert data[0]["title"] == "İstanbul API logs"
+
+
 def test_stats_json(capsys, monkeypatch):
     now = time.time()
     sessions = [
@@ -122,6 +165,42 @@ def test_stats_json(capsys, monkeypatch):
     assert data["tools"][0]["tool"] == "fake"
 
 
+def test_stats_all_adapters_failing_is_an_error(capsys, monkeypatch):
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
+    failing = FailingAdapter("broken", "BrokenTool", "data directory is unreadable")
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [failing])
+    rc = cli.cmd_stats(_args(days=0))
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "stats failed" in captured.err
+    assert "data directory is unreadable" in captured.err
+    assert "Total" not in captured.out
+
+
+def test_stats_all_adapters_failing_keeps_json_output_clean(capsys, monkeypatch):
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
+    failing = FailingAdapter("broken", "BrokenTool", "data directory is unreadable")
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [failing])
+    rc = cli.cmd_stats(_args(days=0, json=True))
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "stats failed" in captured.err
+
+
+def test_stats_partial_failure_keeps_successful_totals(capsys, monkeypatch):
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
+    failing = FailingAdapter("broken", "BrokenTool", "data directory is unreadable")
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter([]), failing])
+    rc = cli.cmd_stats(_args(days=0, json=True))
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert rc == 0
+    assert data["total"]["sessions"] == 0
+    assert [t["tool"] for t in data["tools"]] == ["fake"]
+    assert "stats failed" in captured.err
+
+
 def test_stats_table(capsys, monkeypatch):
     now = time.time()
     sessions = [Session("fake", "s1", "Title", last_active=now - 1000)]
@@ -135,6 +214,72 @@ def test_stats_table(capsys, monkeypatch):
     assert "additional eligibility rules apply" in out
     assert "rename list" in out
     assert "rename will rename these" not in out
+
+
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        (["codex", "codex"], ["codex"]),
+        (["cursor", "codex", "cursor", "aider", "codex"], ["cursor", "codex"]),
+    ],
+)
+def test_repeated_tool_filters_keep_search_and_stats_unique(
+    capsys, monkeypatch, tmp_path, tools, expected
+):
+    now = 1_700_000_000
+    monkeypatch.setattr(cli.util, "now", lambda: now)
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+    monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
+    created = []
+
+    def adapter_class(name, available=True):
+        class SyntheticAdapter(FakeAdapter):
+            def __init__(self):
+                created.append(name)
+                self.name = self.label = name
+                super().__init__([Session(name, f"{name}-1", "Deploy", now - 1000)])
+
+            def available(self):
+                return available
+
+        return SyntheticAdapter
+
+    monkeypatch.setattr(
+        adapters,
+        "_REGISTRY",
+        {
+            "codex": adapter_class("codex"),
+            "cursor": adapter_class("cursor"),
+            "aider": adapter_class("aider", available=False),
+        },
+    )
+    flags = [arg for tool in tools for arg in ("--tool", tool)]
+    assert cli.main(["search", "Deploy", "--json", *flags]) == 0
+    hits = json.loads(capsys.readouterr().out)
+    assert sorted((row["tool"], row["id"]) for row in hits) == sorted(
+        (tool, f"{tool}-1") for tool in expected
+    )
+
+    assert cli.main(["stats", "--json", *flags]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [row["tool"] for row in data["tools"]] == expected
+    assert data["total"]["sessions"] == len(expected)
+    assert data["total"]["stale"] == len(expected)
+    assert created == list(dict.fromkeys(tools)) * 2
+
+
+def test_stats_successful_empty_history_is_not_an_error(capsys, monkeypatch):
+    # A successful discovery that finds nothing must stay a normal empty result,
+    # not the all-adapters-failed error.
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config(idle_seconds=300))
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter([])])
+    rc = cli.cmd_stats(_args(days=0, json=True))
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert rc == 0
+    assert len(data["tools"]) == 1
+    assert data["total"]["sessions"] == 0
+    assert "stats failed" not in captured.err
 
 
 def _stub_list(monkeypatch, plans, now):
@@ -193,3 +338,102 @@ def test_list_json_empty_preview(capsys, monkeypatch):
 
     assert cli.cmd_list(_args(json=True)) == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+def test_search_content_reads_transcripts_only_for_title_misses(capsys, monkeypatch):
+    class RecordingAdapter(FakeAdapter):
+        def __init__(self, sessions, transcripts):
+            super().__init__(sessions, transcripts)
+            self.reads = []
+
+        def read_transcript(self, s):
+            self.reads.append(s.id)
+            return super().read_transcript(s)
+
+    now = time.time()
+    sessions = [
+        Session("fake", "s1", "Fix the deploy script", last_active=now - 100),
+        Session("fake", "s2", "Add dark mode toggle", last_active=now - 200),
+    ]
+    transcripts = {
+        "s1": [Message("user", "deploy notes for the title match")],
+        "s2": [Message("user", "we should deploy postgres on friday")],
+    }
+    adapter = RecordingAdapter(sessions, transcripts)
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [adapter])
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+
+    rc = cli.cmd_search(_args(query="deploy", json=True))
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert adapter.reads == []
+    assert [row["id"] for row in payload] == ["s1"]
+    assert payload[0]["snippet"] is None
+
+    rc = cli.cmd_search(_args(query="deploy", content=True, json=True))
+    payload = {row["id"]: row for row in json.loads(capsys.readouterr().out)}
+    assert rc == 0
+    assert adapter.reads == ["s2"]
+    assert payload["s1"]["snippet"] is None
+    assert "deploy postgres" in payload["s2"]["snippet"]
+
+
+class FailingAdapter:
+    def __init__(self, name, label, message):
+        self.name = name
+        self.label = label
+        self._message = message
+
+    def discover(self, since):
+        raise RuntimeError(self._message)
+
+
+def test_search_all_adapters_failed(capsys, monkeypatch):
+    adapters = [
+        FailingAdapter("alpha", "Alpha", "db locked"),
+        FailingAdapter("beta", "Beta", "permission denied"),
+    ]
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: adapters)
+
+    for argv in (["search", "deploy", "--json"], ["search", "deploy"]):
+        rc = cli.main(argv)
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert "alpha: search failed: db locked" in captured.err
+        assert "beta: search failed: permission denied" in captured.err
+        assert "session discovery failed for all tools (alpha, beta)" in captured.err
+        assert "permissions" in captured.err
+
+
+def test_search_json_empty_when_discovery_succeeds(capsys, monkeypatch):
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter([])])
+
+    rc = cli.main(["search", "deploy", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert json.loads(captured.out) == []
+    assert captured.err == ""
+
+
+def test_search_mixed_adapters_preserve_matches_and_empty_success(capsys, monkeypatch):
+    now = time.time()
+    failing = FailingAdapter("alpha", "Alpha", "db locked")
+    healthy = FakeAdapter([Session("fake", "s1", "Deploy fix", last_active=now - 50)])
+    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [failing, healthy])
+
+    rc = cli.main(["search", "deploy", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "alpha: search failed: db locked" in captured.err
+    data = json.loads(captured.out)
+    assert [row["id"] for row in data] == ["s1"]
+
+    rc = cli.main(["search", "no-such-title", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "alpha: search failed: db locked" in captured.err
+    assert json.loads(captured.out) == []

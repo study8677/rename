@@ -102,13 +102,19 @@ class Engine:
             fields["content_sig"] = sig
         self.state.update(adapter.name, s.id, **fields)
 
-    def _retry_ready(self, adapter: Adapter, s: Session, now_ts: float) -> bool:
+    def _retry_ready(
+        self, adapter: Adapter, s: Session, now_ts: float, *, force: bool = False
+    ) -> bool:
         """False while a session still cools down after an empty naming attempt.
 
         Without this, a session whose namer keeps returning nothing stays the
         most-recent candidate forever and fills every bounded batch, so older
-        eligible sessions are never reached.
+        eligible sessions are never reached. ``force=True`` skips the cooldown
+        so an explicit ``--session`` rename is not silently suppressed while
+        ``rename list`` can still propose the same session.
         """
+        if force:
+            return True
         cooldown = self.cfg.namer_retry_seconds
         if cooldown <= 0:
             return True
@@ -132,6 +138,22 @@ class Engine:
             return False
         misses = prev.get("namer_misses")
         return isinstance(misses, int) and misses > 0
+
+    def _last_attempt_ts(self, adapter: Adapter, s: Session) -> float:
+        """When this session was last named, as a sort key for fair retries.
+
+        A session that has never been attempted sorts ahead of ones already
+        being retried; among retries the least recently attempted one goes
+        first, so a bounded batch cannot keep cycling the same newest failing
+        sessions while older work waits.
+        """
+        prev = self.state.get(adapter.name, s.id)
+        if not prev:
+            return 0.0
+        attempted = prev.get("last_miss_ts")
+        if isinstance(attempted, (int, float)):
+            return float(attempted)
+        return 0.0
 
     def _record_namer_miss(self, adapter: Adapter, s: Session, now_ts: float) -> None:
         """Back off a session whose naming attempt produced nothing."""
@@ -303,13 +325,24 @@ class Engine:
                     self._record_skip(adapter, s, status, sig, now_ts)
 
         # Sessions that just came back empty hand their slot to older work.
-        candidates = [c for c in candidates if self._retry_ready(c[0], c[1], now_ts)]
-        # Never-attempted candidates go ahead of ones already being retried, so a
-        # bounded batch reaches older work that has not had a turn yet rather than
-        # cycling through the same failing newer sessions. Within each group,
-        # most-recent first.
+        # Sessions that just came back empty hand their slot to older work.
+        # An explicit --session rename bypasses the cooldown so the manual
+        # action is never silently dropped.
+        candidates = [
+            c
+            for c in candidates
+            if self._retry_ready(c[0], c[1], now_ts, force=session_filter is not None)
+        ]
+        # Never-attempted candidates go ahead of ones already being retried,
+        # and among retries the least recently attempted one goes first. This
+        # keeps a bounded batch from cycling the same newest failing sessions
+        # while older eligible work waits for a turn.
         candidates.sort(
-            key=lambda c: (self._has_missed(c[0], c[1]), -c[1].last_active)
+            key=lambda c: (
+                self._has_missed(c[0], c[1]),
+                self._last_attempt_ts(c[0], c[1]),
+                -c[1].last_active,
+            )
         )
         total = len(candidates)
         if limit:
@@ -360,7 +393,9 @@ class Engine:
             util.log(f"{tag}{adapter.name} {s.short_id}: {s.title!r} → {title!r}")
 
         if not self.cfg.dry_run:
-            self.state.prune(alive, healthy)
+            # A targeted pass only tracks the selected sessions in alive.
+            if session_filter is None:
+                self.state.prune(alive, healthy)
             self.state.save()
         return renamed, total
 

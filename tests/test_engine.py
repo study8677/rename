@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 from rename.adapters.base import Adapter
 from rename.config import Config
 from rename.engine import Engine
@@ -169,6 +171,30 @@ def test_dry_run_writes_nothing(tmp_path):
     renamed, _ = eng.tick()
     assert renamed == 0
     assert adapter.writes == []
+
+
+@pytest.mark.parametrize(
+    ("session_filter", "expected"),
+    [(None, {"s1", "s2"}), ({"s1"}, {"s1"}), ({"missing"}, set()), (set(), set())],
+)
+def test_session_filter_preserves_unrelated_history(tmp_path, session_filter, expected):
+    sessions = [_idle_session("s1"), _idle_session("s2")]
+    adapter = FakeAdapter(sessions, {s.id: TRANSCRIPT["s1"] for s in sessions})
+    eng = _engine(tmp_path, adapter, FakeNamer())
+    for sid in ("s1", "s2", "gone"):
+        eng.state.update("fake", sid, title="Old", renamed_at=1)
+
+    eng.tick(session_filter=session_filter)
+
+    assert {sid for sid, _ in adapter.writes} == expected
+    saved = StateStore(eng.state.path)
+    for s in sessions:
+        entry = saved.get("fake", s.id)
+        if s.id in expected:
+            assert entry["title"] == "Generated Title"
+        else:
+            assert entry == {"title": "Old", "renamed_at": 1}
+    assert (saved.get("fake", "gone") is None) == (session_filter is None)
 
 
 def test_discover_failure_preserves_state(tmp_path):
@@ -388,6 +414,105 @@ def test_five_failing_sessions_do_not_starve_older_candidate(tmp_path, monkeypat
 
     assert ("target", "Fresh") in adapter.writes
     assert "target task" in namer.calls
+
+
+def test_least_recently_attempted_retry_wins_after_cooldown(tmp_path, monkeypatch):
+    """The least recently attempted eligible retry goes first.
+
+    With batch_size=1 and the default cooldown, five newer sessions that always
+    fail used to refill the single slot in recency order, so an older session
+    that had already failed once (and would succeed on its next attempt) was
+    never retried. Retries are now ordered least-recently-attempted first.
+    The old session was the first to miss, so once every candidate has missed
+    once and the cooldown has elapsed it is the next one picked.
+    """
+    import rename.util as util
+
+    base = 1_000_000.0
+    clock = {"t": base}
+    monkeypatch.setattr(util, "now", lambda: clock["t"])
+
+    sessions = [
+        Session("fake", f"f{i}", f"Old f{i}", last_active=base - 600 - i)
+        for i in range(1, 6)
+    ]
+    sessions.append(Session("fake", "target", "Old target", last_active=base - 900))
+    transcripts = {f"f{i}": [Message("user", f"fail{i} task")] for i in range(1, 6)}
+    transcripts["target"] = [Message("user", "target task")]
+
+    adapter = FakeAdapter(sessions, transcripts)
+    # The five newer sessions always fail; the target fails once and then
+    # succeeds, so once the retries rotate fairly it is named on its second try.
+    class _ThenSucceed(Namer):
+        name = "fake"
+
+        def __init__(self):
+            self.calls: list[str] = []
+            self.missed: set[str] = set()
+
+        def generate(self, messages, *, old_title=None, cwd=None, tool=None):
+            text = messages[0].text
+            self.calls.append(text)
+            if "fail" in text:
+                return ""
+            if text not in self.missed:
+                self.missed.add(text)
+                return ""
+            return "Fresh"
+
+    namer = _ThenSucceed()
+    eng = _engine(tmp_path, adapter, namer, batch_size=1)
+
+    # First passes give every never-attempted candidate a turn (most-recent
+    # first), so all six miss once. Then retries rotate least-recently-attempted
+    # first; the target was attempted first, so it is the one picked after the
+    # cooldown, and its second attempt succeeds.
+    for _ in range(40):
+        before = len(namer.calls)
+        renamed, _ = eng.tick()
+        assert len(namer.calls) - before <= 1  # per-pass call limit preserved
+        clock["t"] += eng.cfg.poll_seconds
+        if renamed:
+            break
+
+    assert ("target", "Fresh") in adapter.writes
+    assert "target task" in namer.calls
+
+
+def test_explicit_session_rename_ignores_cooldown(tmp_path, monkeypatch):
+    """A manual --session rename is not silently dropped by the cooldown.
+
+    ``rename list`` keeps proposing a session that is still cooling down, so
+    an explicit ``--session`` request must not be a no-op for the same reason
+    the automatic pass skips it.
+    """
+    import rename.util as util
+
+    base = 1_000_000.0
+    clock = {"t": base}
+    monkeypatch.setattr(util, "now", lambda: clock["t"])
+
+    sessions = [
+        Session("fake", "newer", "Old newer", last_active=base - 600),
+        Session("fake", "older", "Old older", last_active=base - 900),
+    ]
+    transcripts = {
+        "newer": [Message("user", "newer task")],
+        "older": [Message("user", "older task")],
+    }
+    adapter = FakeAdapter(sessions, transcripts)
+    namer = _SelectiveNamer()
+    eng = _engine(tmp_path, adapter, namer, batch_size=1)
+
+    eng.tick()  # newer misses and starts cooling down
+    namer.mute = ""  # the namer recovers; the cooldown is still running
+
+    # The user explicitly asks to rename the cooled-down session. Without the
+    # cooldown bypass the session would be skipped and nothing written.
+    renamed, total = eng.tick(session_filter={"newer"})
+    assert total == 1
+    assert renamed == 1
+    assert adapter.writes == [("newer", "Fresh")]
 
 
 def test_end_to_end_real_claude_adapter(tmp_path, monkeypatch):

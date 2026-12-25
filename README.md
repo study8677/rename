@@ -150,8 +150,9 @@ $ rename search postgres --content   # 连消息正文一起搜,带匹配片段
 
 ```bash
 rename once                          # 只改最近的一批（默认行为）
-rename once --historical --dry-run   # 预览所有"装 rename 之前"的会话
-rename once --historical             # 真把整个历史跑一遍（不受 max-age / batch 限制）
+rename once --historical --dry-run   # 预览符合条件的会话（包括装 rename 之前的会话）
+rename once --historical             # 不受 max-age / batch 限制，仍遵守空闲阈值
+rename once --historical --all       # 空闲阈值也设为 0（与 dashboard 一致）
 rename once --session <id>           # 强行只改某一个会话
 ```
 
@@ -302,7 +303,6 @@ rename-gui
 idle_seconds = 300          # 空闲 5 分钟后改名
 poll_seconds = 60           # 每分钟扫一次
 batch_size = 25             # 每次扫描最多改 N 个（0 = 不限）
-namer_retry_seconds = 300   # 取名失败后先跳过该会话多久（0 = 下次就重试）
 tools = ["claude-code", "codex", "cursor"]
 namer = "heuristic"         # heuristic | claude | codex | anthropic | openai
 max_age_days = 7            # 忽略超过一周未活动的会话
@@ -376,6 +376,8 @@ model = "gpt-4o-mini"
 默认什么都不会发生。首次运行会记一个基线时间戳，后台只会改"基线之后才活跃"
 的会话。想把积压的历史也跑一遍？点 dashboard 上的 **"改名历史会话"**，
 或者跑 `rename once --historical --dry-run` 先预览，没问题再去掉 `--dry-run`。
+该命令仍遵守配置中的空闲阈值；加上 `--all` 则将空闲阈值设为 0，与 dashboard 一致。
+这两个选项仅适用于单次运行（`once` 或 `run --once`）。
 
 ## 参与贡献
 

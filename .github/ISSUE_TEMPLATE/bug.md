@@ -28,6 +28,8 @@ labels: bug
 
 ## Logs
 
+> ⚠️ Please **REDACT** any private session titles or content before pasting logs or examples.
+
 <details>
 <summary>rename log (tail of ~/.local/state/rename/rename.log on macOS/Linux, %LOCALAPPDATA%\rename\rename.log on Windows)</summary>
 
