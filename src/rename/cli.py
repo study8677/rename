@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from contextlib import nullcontext, redirect_stdout
 
 from . import __version__, service, util
 from . import config as config_mod
@@ -127,6 +128,18 @@ def _build(cfg: config_mod.Config):
     return adapters, namer, state, Engine(cfg, adapters, namer, state)
 
 
+def _discovery_diagnostics(args):
+    """Keep discovery's verbose messages off stdout in JSON mode."""
+    return redirect_stdout(sys.stderr) if getattr(args, "json", False) else nullcontext()
+
+
+def _no_adapters(cfg: config_mod.Config, args) -> int:
+    configured = ", ".join(dict.fromkeys(cfg.tools)) or "none"
+    stream = sys.stderr if getattr(args, "json", False) else sys.stdout
+    print(f"No supported tools found (configured: {configured}).", file=stream)
+    return 1
+
+
 # --------------------------------------------------------------------------- #
 # commands
 # --------------------------------------------------------------------------- #
@@ -183,10 +196,10 @@ def cmd_run(args) -> int:
 def cmd_list(args) -> int:
     cfg = _apply_overrides(config_mod.load(), args)
     util.set_verbose(args.verbose)
-    adapters, namer, state, engine = _build(cfg)
+    with _discovery_diagnostics(args):
+        adapters, namer, state, engine = _build(cfg)
     if not adapters:
-        print("No supported tools found (Claude Code, Codex, Cursor).")
-        return 1
+        return _no_adapters(cfg, args)
 
     plans, _, _ = engine.plan()
     if getattr(args, "json", False):
@@ -402,10 +415,10 @@ def _content_hit(adapter, session, q: str) -> str | None:
 def cmd_search(args) -> int:
     cfg = _apply_overrides(config_mod.load(), args)
     util.set_verbose(args.verbose)
-    adapters = get_adapters(cfg)
+    with _discovery_diagnostics(args):
+        adapters = get_adapters(cfg)
     if not adapters:
-        print("No supported tools found (Claude Code, Codex, Cursor).")
-        return 1
+        return _no_adapters(cfg, args)
 
     q = args.query.lower()
     since = util.now() - args.days * 86400 if args.days else 0.0
@@ -479,10 +492,10 @@ def cmd_search(args) -> int:
 def cmd_stats(args) -> int:
     cfg = _apply_overrides(config_mod.load(), args)
     util.set_verbose(args.verbose)
-    adapters = get_adapters(cfg)
+    with _discovery_diagnostics(args):
+        adapters = get_adapters(cfg)
     if not adapters:
-        print("No supported tools found (Claude Code, Codex, Cursor).")
-        return 1
+        return _no_adapters(cfg, args)
 
     now = util.now()
     since = now - args.days * 86400 if args.days else 0.0
