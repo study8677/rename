@@ -107,6 +107,36 @@ def test_search_json_output(capsys, monkeypatch):
     assert data[0]["cwd"] == "/home/me/proj"
 
 
+@pytest.mark.parametrize(
+    ("flag", "value"), [("--days", "-1"), ("--days", "-90"), ("--limit", "-1")]
+)
+def test_search_rejects_negative_values_before_discovery(
+    flag, value, monkeypatch, capsys
+):
+    discovered = []
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: discovered.append(True) or [])
+    with pytest.raises(SystemExit) as exit:
+        cli.main(["search", "deploy", flag, value])
+    assert exit.value.code == 2
+    assert flag in capsys.readouterr().err
+    assert discovered == []
+
+
+def test_search_accepts_zero_days_and_zero_limit(capsys, monkeypatch):
+    now = time.time()
+    # Older than the 90-day default: ``--days 0`` must include it, proving
+    # unrestricted history rather than the default window.
+    sessions = [Session("fake", "s1", "deploy notes", last_active=now - 400 * 86400)]
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+
+    args = cli.build_parser().parse_args(["search", "deploy", "--days", "0", "--limit", "0"])
+    assert (args.days, args.limit) == (0, 0)
+    assert cli.cmd_search(args) == 0
+    out = capsys.readouterr().out
+    assert "1 match" in out  # --days 0 searched all history
+    assert "deploy notes" not in out  # --limit 0 shows no rows
+
+
 def test_highlight_alignment_ascii_unicode_repeated_and_empty(monkeypatch):
     monkeypatch.setattr(cli, "_c", lambda s, code: f"[{s}]")
 

@@ -6,6 +6,9 @@ All notable changes to this project are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- **Search rejects negative `--days` and `--limit` (#29).** `rename search`
+  now exits with a usage error before any adapter runs; `--days 0` still
+  means all history, and the defaults are unchanged.
 - Reject `run --historical` and `run --all` without `--once` instead of silently
   ignoring the flags; clarify that historical mode retains the idle threshold unless `--all` is set.
 - **Codex sidebar title persistence and refresh (#8, #9).** Codex now prefers
