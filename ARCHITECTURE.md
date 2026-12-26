@@ -184,7 +184,9 @@ escape hatches exist for the user to opt in:
 - **`tick(include_historical=True)`** — bypass the gate for one whole pass.
   Used by `rename once --historical` and the dashboard's "Rename historical
   sessions" button. The CLI also drops `max_age_days` and the batch cap in
-  this mode (`since = 0.0`, `limit = 0`) so the *full* backlog is processed.
+  this mode (`since = 0.0`, `limit = 0`), but the idle and other eligibility
+  gates still apply. The dashboard also passes `--all`, which sets the idle
+  threshold to zero. Historical and all-session flags are only for one-shot runs.
 - **`tick(session_filter={…})`** — a per-session override. Per-session forced
   renames bypass the historical gate because the user explicitly named a
   single target.

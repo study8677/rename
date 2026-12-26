@@ -12,7 +12,8 @@ import re
 from ..util import clean_text, is_trivial
 from .base import Namer
 
-_CLAUSE = re.compile(r"[。.!?！？\n;；:：]")
+# A period followed by a word character can be part of a name or version.
+_CLAUSE = re.compile(r"[。!?！？\n;；:：]|\.(?!\w)")
 _LEAD_SLASH = re.compile(r"^/[a-zA-Z][\w-]*\s+")
 _LEAD_FILLER = re.compile(
     r"^(please|pls|can you|could you|help me|i want to|i need to|let's|lets|"

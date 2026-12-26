@@ -46,6 +46,58 @@ def trunc(text: str, width: int) -> str:
     return text
 
 
+def _find_ci_span(text: str, query: str) -> tuple[int, int] | None:
+    """Return (start, end) indices in ``text`` for a case-insensitive match of ``query``."""
+    lowered = text.lower()
+    q_low = query.lower()
+    pos = lowered.find(q_low)
+    if pos < 0:
+        return None
+    origins: list[int] = []
+    for i, ch in enumerate(text):
+        origins.extend([i] * len(ch.lower()))
+    if len(origins) != len(lowered):
+        return max(0, min(pos, len(text) - 1)), min(len(text), pos + len(q_low))
+    return origins[pos], origins[pos + len(q_low) - 1] + 1
+
+
+def trunc_match(text: str, query: str, width: int = 50) -> str:
+    """Truncate ``text`` to ``width`` characters while keeping ``query`` visible."""
+    text = (text or "—").replace("\n", " ")
+    if len(text) <= width or not query:
+        return trunc(text, width)
+    span = _find_ci_span(text, query)
+    if span is None:
+        return trunc(text, width)
+    start_idx, end_idx = span
+    match_len = end_idx - start_idx
+    if end_idx <= width - 1:
+        return trunc(text, width)
+    if len(text) - start_idx <= width - 1:
+        return "…" + text[len(text) - (width - 1) :]
+    if match_len == width:
+        return text[start_idx:end_idx]
+    if match_len == width - 1:
+        if start_idx == 0:
+            return text[start_idx:end_idx] + "…"
+        return "…" + text[start_idx:end_idx]
+    if match_len > width:
+        if start_idx == 0:
+            return text[: width - 1] + "…"
+        return "…" + text[start_idx : start_idx + max(1, width - 2)] + "…"
+    pad = (width - 2 - match_len) // 2
+    start = max(0, start_idx - pad)
+    end = start + width - 2
+    if start == 0:
+        end = min(len(text), width - 1)
+    elif end >= len(text):
+        end = len(text)
+        start = max(0, end - (width - 1))
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return prefix + text[start:end] + suffix
+
+
 # --------------------------------------------------------------------------- #
 # wiring
 # --------------------------------------------------------------------------- #
@@ -303,16 +355,33 @@ def _highlight(text: str, query: str) -> str:
     """Bold-yellow every case-insensitive occurrence of query in text."""
     if not query:
         return text
-    low, q = text.lower(), query.lower()
-    out, i = [], 0
+    q = query.lower()
+    low_parts: list[str] = []
+    index_map: list[int] = []
+    for idx, ch in enumerate(text):
+        lowered = ch.lower()
+        low_parts.append(lowered)
+        index_map.extend([idx] * len(lowered))
+    low = text.lower()
+    if len(low) != len(index_map):
+        low = "".join(low_parts)
+    out: list[str] = []
+    low_pos = 0
+    orig_pos = 0
     while True:
-        j = low.find(q, i)
+        j = low.find(q, low_pos)
         if j < 0:
-            out.append(text[i:])
+            out.append(text[orig_pos:])
             return "".join(out)
-        out.append(text[i:j])
-        out.append(_c(text[j : j + len(query)], "1;33"))
-        i = j + len(query)
+        end = j + len(q)
+        orig_start = index_map[j]
+        orig_end = index_map[end - 1] + 1
+        out.append(text[orig_pos:orig_start])
+        out.append(_c(text[orig_start:orig_end], "1;33"))
+        orig_pos = orig_end
+        low_pos = end
+        while low_pos < len(low) and index_map[low_pos] < orig_pos:
+            low_pos += 1
 
 
 def _content_hit(adapter, session, q: str) -> str | None:
@@ -342,10 +411,12 @@ def cmd_search(args) -> int:
     since = util.now() - args.days * 86400 if args.days else 0.0
     now = util.now()
     hits: list[tuple] = []  # (last_active, label, session, snippet)
+    failed: list[str] = []
     for adapter in adapters:
         try:
             sessions = adapter.discover(since)
         except Exception as exc:
+            failed.append(adapter.name)
             util.log(f"{adapter.name}: search failed: {exc}", level="warn")
             continue
         for s in sessions:
@@ -355,6 +426,15 @@ def cmd_search(args) -> int:
                 snippet = _content_hit(adapter, s, q)
                 if snippet:
                     hits.append((s.last_active, adapter.label, s, snippet))
+
+    if len(failed) == len(adapters):
+        util.log(
+            f"session discovery failed for all tools ({', '.join(failed)}); "
+            "check the warnings above and verify tool data access and permissions.",
+            level="error",
+        )
+        return 1
+
     hits.sort(key=lambda h: h[0], reverse=True)
 
     if getattr(args, "json", False):
@@ -386,7 +466,7 @@ def cmd_search(args) -> int:
     for _last_active, label, s, snippet in shown:
         when = util.fmt_dur(s.idle_seconds(now))
         loc = dim("  " + os.path.basename(s.cwd.rstrip("/"))) if s.cwd else ""
-        title = _highlight(trunc(s.title or "—", 50), args.query)
+        title = _highlight(trunc_match(s.title or "—", args.query, 50), args.query)
         print(f"  {label:<12} {when:>5}  {title}{loc}")
         if snippet:
             print(f"               {dim('…')} {_highlight(snippet, args.query)}")
@@ -410,12 +490,14 @@ def cmd_stats(args) -> int:
     state.load()
 
     rows: list[dict] = []
+    failures: list[tuple[str, str]] = []
     oldest: tuple[float, str] | None = None
     for adapter in adapters:
         try:
             sessions = adapter.discover(since)
         except Exception as exc:
             util.log(f"{adapter.name}: stats failed: {exc}", level="warn")
+            failures.append((adapter.label, str(exc)))
             continue
         untitled = sum(1 for s in sessions if not (s.title or "").strip())
         stale = sum(1 for s in sessions if s.idle_seconds(now) >= cfg.idle_seconds)
@@ -432,6 +514,16 @@ def cmd_stats(args) -> int:
                 "renamed": state.renamed_count(adapter.name),
             }
         )
+
+    if failures and len(failures) == len(adapters):
+        detail = "; ".join(f"{label}: {err}" for label, err in failures)
+        util.log(
+            "stats failed: every discovery adapter failed "
+            f"({detail}). Check that the tool data directories exist and are readable, "
+            "or run with --verbose for details.",
+            level="error",
+        )
+        return 1
 
     keys = ("sessions", "untitled", "stale", "renamed")
     total = {k: sum(r[k] for r in rows) for k in keys}
@@ -499,6 +591,19 @@ def _add_common(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("-v", "--verbose", action="store_true", help="verbose logging")
 
 
+def _non_negative_int(value: str) -> int:
+    """Parse a non-negative integer CLI option, rejecting negative values."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(
+            f"--limit must be 0 (unlimited) or a positive integer, got {parsed}"
+        )
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rename",
@@ -508,11 +613,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-V", "--version", action="version", version=f"rename {__version__}")
     sub = p.add_subparsers(dest="cmd")
 
+    historical_help = (
+        "also include sessions that existed before rename's first run; "
+        "ignores --max-age-days and the batch cap, but keeps the idle threshold "
+        "(add --all for idle 0)"
+    )
     pr = sub.add_parser("run", help="run the renamer (daemon by default)")
     _add_common(pr)
     pr.add_argument("--once", action="store_true", help="single pass, then exit")
     pr.add_argument("--interval", type=int, metavar="SEC", help="seconds between passes")
-    pr.add_argument("--limit", type=int, metavar="N", help="max sessions to rename per pass")
+    pr.add_argument(
+        "--limit", type=_non_negative_int, metavar="N", help="max sessions to rename per pass"
+    )
     pr.add_argument("--dry-run", action="store_true", help="log changes without writing")
     pr.add_argument(
         "--all", action="store_true", help="with --once: rename ALL eligible sessions now"
@@ -520,14 +632,13 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument(
         "--historical",
         action="store_true",
-        help="also include sessions that existed before rename's first run "
-        "(by default the daemon only touches conversations active after install)",
+        help="with --once: " + historical_help,
     )
     pr.set_defaults(func=cmd_run)
 
     po = sub.add_parser("once", help="single pass, then exit (alias for `run --once`)")
     _add_common(po)
-    po.add_argument("--limit", type=int, metavar="N", help="max sessions to rename")
+    po.add_argument("--limit", type=_non_negative_int, metavar="N", help="max sessions to rename")
     po.add_argument("--dry-run", action="store_true", help="log changes without writing")
     po.add_argument(
         "--all",
@@ -537,10 +648,7 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument(
         "--historical",
         action="store_true",
-        help="also include sessions that existed before rename's first run; "
-        "implies --all and ignores --max-age-days. Use this to opt-in to "
-        "renaming your entire chat history (the GUI's 'Rename historical "
-        "sessions' button does the same thing).",
+        help=historical_help,
     )
     po.add_argument(
         "--session",
@@ -571,7 +679,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="limit to specific tool(s); repeatable",
     )
     psr.add_argument(
-        "--days", type=_nonnegative_int, default=90, help="how far back to search (default: 90, 0 = all)"
+        "--days",
+        type=_nonnegative_int,
+        default=90,
+        help="how far back to search (default: 90, 0 = all)",
     )
     psr.add_argument("--limit", type=_nonnegative_int, default=30, help="max results to show")
     psr.add_argument("--json", action="store_true", help="output JSON instead of a table")
@@ -631,6 +742,15 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(args, "cmd", None):
         parser.print_help()
         return 0
+    if args.cmd == "run" and not args.once and (args.historical or args.all):
+        flags = " ".join(
+            flag for flag, enabled in (("--historical", args.historical), ("--all", args.all))
+            if enabled
+        )
+        parser.error(
+            f"{flags} can only be used for a single pass; use `rename once {flags}` "
+            "or add --once to rename run"
+        )
     for attr, default in _DEFAULTS.items():
         if not hasattr(args, attr):
             setattr(args, attr, default)
