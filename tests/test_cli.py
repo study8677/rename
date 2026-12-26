@@ -463,3 +463,91 @@ def test_zero_and_positive_batch_limits_accepted_for_all_run_forms():
         (["run", "--limit", "2"], 2),
     ):
         assert parser.parse_args(argv).limit == expected
+
+
+def test_trunc_match_keeps_late_query_visible():
+    assert cli.trunc_match("Deploy notes", "deploy", 50) == "Deploy notes"
+
+    near_edge = "a" * 48 + "deploy"
+    rendered_edge = cli.trunc_match(near_edge, "deploy", 50)
+    assert "deploy" in rendered_edge
+    assert len(rendered_edge) <= 50
+
+    late = "x" * 55 + "deploy" + " tail"
+    rendered_late = cli.trunc_match(late, "deploy", 50)
+    assert "deploy" in rendered_late
+    assert rendered_late.startswith("…")
+    assert len(rendered_late) <= 50
+
+    # 49-char trailing query fits in width 50 with only a leading ellipsis.
+    trailing_49 = "a" * 49
+    rendered_49 = cli.trunc_match("prefix " + trailing_49, trailing_49, 50)
+    assert rendered_49 == "…" + trailing_49
+    assert len(rendered_49) == 50
+
+    # Expanding lowercase prefix (Turkish İ -> i + combining dot) must map back
+    # to original-title offsets so the trailing match stays visible.
+    dotted_prefix = "\u0130" * 50 + "deploy"
+    rendered_unicode = cli.trunc_match(dotted_prefix, "deploy", 50)
+    assert rendered_unicode.endswith("deploy")
+    assert rendered_unicode.startswith("…")
+    assert len(rendered_unicode) == 50
+
+    # Contextual Greek final sigma lowercases differently over the whole string
+    # ("ΟΣ".lower() == "ος") than per-character ("Ο".lower() + "Σ".lower() == "οσ").
+    sigma_title = "x" * 55 + " \u039f\u03a3"
+    rendered_sigma = cli.trunc_match(sigma_title, "\u039f\u03a3", 50)
+    assert rendered_sigma.endswith(" \u039f\u03a3")
+    assert rendered_sigma.startswith("…")
+    assert len(rendered_sigma) == 50
+
+    # Repeated match keeps the first occurrence visible cleanly.
+    repeated = "deploy " + "x" * 60 + " deploy"
+    rendered_repeated = cli.trunc_match(repeated, "deploy", 50)
+    assert rendered_repeated.startswith("deploy ")
+    assert rendered_repeated.endswith("…")
+    assert len(rendered_repeated) == 50
+
+    repeated_late = "a" * 55 + "deploy mid deploy"
+    rendered_repeated_late = cli.trunc_match(repeated_late, "deploy", 50)
+    assert "deploy" in rendered_repeated_late
+    assert len(rendered_repeated_late) <= 50
+
+    # 49-char query in the middle stays completely intact with a single ellipsis.
+    mid_49 = "m" * 49
+    rendered_mid_49 = cli.trunc_match("pre" + mid_49 + "post", mid_49, 50)
+    assert rendered_mid_49 == "…" + mid_49
+    assert len(rendered_mid_49) == 50
+
+    # 50-char query at the start keeps the full match with no leading ellipsis.
+    exact_50 = "q" * 50
+    rendered_start_50 = cli.trunc_match(exact_50 + " tail", exact_50, 50)
+    assert rendered_start_50 == exact_50
+    assert not rendered_start_50.startswith("…")
+    assert len(rendered_start_50) == 50
+
+    # 50-char query in the middle keeps the full match with no ellipses.
+    rendered_mid_50 = cli.trunc_match("pre " + exact_50 + " post", exact_50, 50)
+    assert rendered_mid_50 == exact_50
+    assert len(rendered_mid_50) == 50
+
+
+def test_search_terminal_output_highlights_49_and_50_char_matches(capsys, monkeypatch):
+    now = time.time()
+    mid_49 = "m" * 49
+    exact_50 = "q" * 50
+    sessions = [
+        Session("fake", "s1", "pre" + mid_49 + "post", last_active=now - 10),
+        Session("fake", "s2", exact_50 + " trailing", last_active=now - 20),
+    ]
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+    monkeypatch.setattr(cli, "_tty", lambda: True)
+
+    assert cli.cmd_search(_args(query=mid_49)) == 0
+    out_49 = capsys.readouterr().out
+    assert f"…\033[1;33m{mid_49}\033[0m" in out_49
+
+    assert cli.cmd_search(_args(query=exact_50)) == 0
+    out_50 = capsys.readouterr().out
+    assert f"\033[1;33m{exact_50}\033[0m" in out_50
+    assert f"…\033[1;33m{exact_50}" not in out_50

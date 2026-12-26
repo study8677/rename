@@ -46,6 +46,58 @@ def trunc(text: str, width: int) -> str:
     return text
 
 
+def _find_ci_span(text: str, query: str) -> tuple[int, int] | None:
+    """Return (start, end) indices in ``text`` for a case-insensitive match of ``query``."""
+    lowered = text.lower()
+    q_low = query.lower()
+    pos = lowered.find(q_low)
+    if pos < 0:
+        return None
+    origins: list[int] = []
+    for i, ch in enumerate(text):
+        origins.extend([i] * len(ch.lower()))
+    if len(origins) != len(lowered):
+        return max(0, min(pos, len(text) - 1)), min(len(text), pos + len(q_low))
+    return origins[pos], origins[pos + len(q_low) - 1] + 1
+
+
+def trunc_match(text: str, query: str, width: int = 50) -> str:
+    """Truncate ``text`` to ``width`` characters while keeping ``query`` visible."""
+    text = (text or "—").replace("\n", " ")
+    if len(text) <= width or not query:
+        return trunc(text, width)
+    span = _find_ci_span(text, query)
+    if span is None:
+        return trunc(text, width)
+    start_idx, end_idx = span
+    match_len = end_idx - start_idx
+    if end_idx <= width - 1:
+        return trunc(text, width)
+    if len(text) - start_idx <= width - 1:
+        return "…" + text[len(text) - (width - 1) :]
+    if match_len == width:
+        return text[start_idx:end_idx]
+    if match_len == width - 1:
+        if start_idx == 0:
+            return text[start_idx:end_idx] + "…"
+        return "…" + text[start_idx:end_idx]
+    if match_len > width:
+        if start_idx == 0:
+            return text[: width - 1] + "…"
+        return "…" + text[start_idx : start_idx + max(1, width - 2)] + "…"
+    pad = (width - 2 - match_len) // 2
+    start = max(0, start_idx - pad)
+    end = start + width - 2
+    if start == 0:
+        end = min(len(text), width - 1)
+    elif end >= len(text):
+        end = len(text)
+        start = max(0, end - (width - 1))
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return prefix + text[start:end] + suffix
+
+
 # --------------------------------------------------------------------------- #
 # wiring
 # --------------------------------------------------------------------------- #
@@ -399,7 +451,7 @@ def cmd_search(args) -> int:
     for _last_active, label, s, snippet in shown:
         when = util.fmt_dur(s.idle_seconds(now))
         loc = dim("  " + os.path.basename(s.cwd.rstrip("/"))) if s.cwd else ""
-        title = _highlight(trunc(s.title or "—", 50), args.query)
+        title = _highlight(trunc_match(s.title or "—", args.query, 50), args.query)
         print(f"  {label:<12} {when:>5}  {title}{loc}")
         if snippet:
             print(f"               {dim('…')} {_highlight(snippet, args.query)}")
