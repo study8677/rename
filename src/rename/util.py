@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import json
 import os
 import re
+import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,13 +35,12 @@ def _migrate_legacy(base: Path) -> None:
     one is already populated, this is a no-op."""
     legacy = base / _LEGACY_APP
     new = base / APP
-    if legacy.exists() and not new.exists():
-        try:
+    try:
+        if legacy.is_dir() and not new.exists() and not new.is_symlink():
             new.parent.mkdir(parents=True, exist_ok=True)
             legacy.rename(new)
-        except OSError:
-            pass  # Best-effort. Worst case: user keeps the old data; we
-                  # start fresh under the new name. They can `mv` by hand.
+    except OSError:
+        pass  # Best effort. Leave the old directory in place on failure.
 
 
 def config_dir() -> Path:
@@ -62,6 +65,115 @@ def state_path() -> Path:
 
 def log_path() -> Path:
     return state_dir() / "rename.log"
+
+
+def _regular_info(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"refusing symlink or non-regular file: {path}")
+    return info
+
+
+def read_regular(path: Path) -> bytes:
+    """Read a regular file without following a substituted link or blocking on a FIFO."""
+    _regular_info(path)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, _regular_info(path)):
+            raise OSError(f"file changed while opening: {path}")
+        return source.read()
+
+
+def _publish_new(tmp: str, path: Path, data: bytes) -> None:
+    try:
+        os.link(tmp, path)
+        return
+    except OSError as exc:
+        # Windows can map ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED to EINVAL.
+        unsupported = (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS)
+        if exc.errno not in unsupported and getattr(exc, "winerror", None) not in (1, 50):
+            raise
+
+    # Without hard links the file can become visible before the write
+    # finishes. Exclusive creation still protects a competing config.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
+    created = None
+    try:
+        with os.fdopen(fd, "wb") as output:
+            created = os.fstat(fd)
+            output.write(data)
+    except OSError:
+        # A failed write must not leave a partial default or remove a newer config.
+        try:
+            if created is not None and os.path.samestat(created, path.lstat()):
+                path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write(
+    path: Path, data: bytes, *, expected: bytes | None = None,
+    private: bool = False, create_only: bool = False,
+) -> None:
+    """Publish a complete sibling file. Never replace a link or special file.
+
+    expected guards read-modify-write callers against edits during preparation.
+    create_only prefers a hard link and falls back to exclusive creation.
+    """
+    try:
+        info = _regular_info(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None and create_only:
+        return
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+        if info is not None and not private:
+            os.chmod(tmp, info.st_mode & 0o777)
+        if expected is not None and read_regular(path) != expected:
+            raise RuntimeError(f"{path} changed during rename")
+        if create_only:
+            try:
+                _publish_new(tmp, path, data)
+            except FileExistsError:
+                _regular_info(path)
+        else:
+            try:
+                _regular_info(path)
+            except FileNotFoundError:
+                if expected is not None:
+                    raise
+            os.replace(tmp, path)
+    finally:
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except PermissionError:
+            # Windows refuses to delete a temp that inherited read-only mode.
+            os.chmod(tmp, 0o600)
+            Path(tmp).unlink(missing_ok=True)
+
+
+def json_object(raw: str | bytes) -> dict:
+    """Decode a JSON object, rejecting malformed records and other JSON types."""
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("expected JSON object")
+    return data
+
+
+def update_json_title(path: Path, title: str, *, prefer_summary: bool = False) -> None:
+    original = read_regular(path)
+    data = json_object(original.decode("utf-8"))
+    key = "summary" if prefer_summary and "summary" in data else "title"
+    data[key] = title
+    updated = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    atomic_write(path, updated, expected=original)
 
 
 def home() -> Path:
@@ -100,7 +212,17 @@ def log(msg: str, *, level: str = "info") -> None:
         return
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     line = f"{stamp} [{level}] {msg}"
-    stream = sys.stderr if level in ("warn", "error") else sys.stdout
+    stream = sys.stdout if level == "info" else sys.stderr
+    if stream is None:  # pythonw.exe has no console streams
+        try:
+            path = log_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.is_symlink():
+                with path.open("a", encoding="utf-8") as output:
+                    print(line, file=output)
+        except OSError:
+            pass
+        return
     print(line, file=stream, flush=True)
 
 

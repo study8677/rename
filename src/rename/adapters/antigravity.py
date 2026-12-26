@@ -56,12 +56,10 @@ import base64
 import json
 import os
 import sqlite3
-import stat
-import tempfile
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import util
 from ..models import Message, Session
 from . import _proto
 from ._antigravity_native import discover_conversations, display_title
@@ -120,7 +118,7 @@ def _companion_pb() -> Path | None:
 def _parse_vscdb_entries(envelope_b64: str) -> list[tuple[str, bytes]]:
     """Decode the SQLite text -> [(uuid, CascadeTrajectorySummary-bytes), …]."""
     try:
-        envelope = base64.b64decode(envelope_b64)
+        envelope = base64.b64decode(envelope_b64, validate=True)
     except (ValueError, TypeError):
         return []
     out: list[tuple[str, bytes]] = []
@@ -146,7 +144,7 @@ def _parse_vscdb_entries(envelope_b64: str) -> list[tuple[str, bytes]]:
         if not b64:
             continue
         try:
-            inner = base64.b64decode(b64)
+            inner = base64.b64decode(b64, validate=True)
         except (ValueError, TypeError):
             continue
         out.append((uid, inner))
@@ -228,6 +226,8 @@ def _summary_field(inner: bytes, field_num: int):
     """Return the raw value of one top-level field in CascadeTrajectorySummary."""
     for fn, _wt, val, *_ in _proto.iter_fields(inner):
         if fn == field_num:
+            if _wt != _proto.WIRE_LEN:
+                raise ValueError("invalid summary wire type")
             return val
     return None
 
@@ -262,7 +262,7 @@ def _entry_matches(entry_bytes: bytes, target_uid_bytes: bytes) -> bool:
 # --------------------------------------------------------------------------- #
 def _rewrite_vscdb_summary(envelope_b64: str, target_uid: str, new_summary: str) -> str:
     """Return a new base64 envelope with ``target_uid``'s summary field replaced."""
-    envelope = base64.b64decode(envelope_b64)
+    envelope = base64.b64decode(envelope_b64, validate=True)
     target_uid_bytes = target_uid.encode("utf-8")
     new_summary_bytes = new_summary.encode("utf-8")
 
@@ -275,7 +275,7 @@ def _rewrite_vscdb_summary(envelope_b64: str, target_uid: str, new_summary: str)
                 break
         if b64_inner is None:
             return wrapper
-        inner = base64.b64decode(b64_inner)
+        inner = base64.b64decode(b64_inner, validate=True)
         new_inner = _rewrite_inner_summary(inner, new_summary_bytes)
         new_b64 = base64.b64encode(new_inner)
         return _proto.rewrite(
@@ -337,7 +337,7 @@ def _confirm_summary(entries: list[tuple[str, bytes]], session_id: str, title: s
 
 
 def _last_active(value: str | None) -> float:
-    if not value:
+    if not isinstance(value, str) or not value:
         return 0
     try:
         date = datetime.fromisoformat(value)
@@ -359,11 +359,14 @@ class AntigravityAdapter(Adapter):
         return _NATIVE_DB.is_file() or _state_vscdb() is not None or _companion_pb() is not None
 
     def discover(self, since: float) -> list[Session]:
+        self.discovery_incomplete = False
+        self.discovery_offline = False
         native_store = _NATIVE_DB.is_file()
         if native_store:
             native_sessions = self._discover_native(since)
             if native_sessions is not None:
                 return native_sessions
+            util.log("antigravity: Conversation API unavailable", level="debug")
 
         sessions: dict[str, Session] = {}
         for session in self._discover_vscdb(since) + self._discover_companion(since):
@@ -372,15 +375,26 @@ class AntigravityAdapter(Adapter):
                 if native_store:
                     session.rename_block_reason = "Antigravity Conversation API is unavailable"
                 sessions[session.id] = session
+        if native_store:
+            # A closed app alone is normal. Keep any legacy store errors hard.
+            self.discovery_offline = not self.discovery_incomplete
+            self.discovery_incomplete = True
         return list(sessions.values())
 
     def _discover_native(self, since: float) -> list[Session] | None:
         native = discover_conversations(_NATIVE_DB.parent)
         if native is None:
+            # Opening SQLite alone won't detect a corrupt file. Read the schema
+            # without requiring any particular version of the desktop index.
+            try:
+                with connect_read(_NATIVE_DB) as con:
+                    con.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+            except (sqlite3.Error, OSError) as exc:
+                self.discovery_warning(exc)
             return None
         client, conversations = native
         try:
-            with closing(connect_read(_NATIVE_DB)) as con:
+            with connect_read(_NATIVE_DB) as con:
                 indexed = {
                     uid: (uris, bool(busy))
                     for uid, uris, busy in con.execute(
@@ -388,15 +402,22 @@ class AntigravityAdapter(Adapter):
                         "FROM conversation_summaries"
                     )
                 }
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             indexed = {}
 
         sessions = {}
         for conversation in conversations:
-            uid = conversation["id"]
+            if not isinstance(conversation, dict):
+                continue
+            uid = conversation.get("id")
+            if not isinstance(uid, str) or not uid:
+                continue
             state = conversation.get("state", {})
+            if not isinstance(state, dict):
+                continue
             updated = state.get("updateTime")
-            created = conversation.get("metadata", {}).get("createTime")
+            metadata = conversation.get("metadata")
+            created = metadata.get("createTime") if isinstance(metadata, dict) else None
             last_active = _last_active(updated or created)
             if last_active < since:
                 continue
@@ -410,7 +431,7 @@ class AntigravityAdapter(Adapter):
                     and isinstance(workspaces[0], str)
                 ):
                     cwd = workspaces[0]
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 pass
             sessions[uid] = Session(
                 tool=self.name,
@@ -458,21 +479,23 @@ class AntigravityAdapter(Adapter):
         db = _state_vscdb()
         if not db:
             return []
-        con = connect_read(db)
         try:
-            row = con.execute(
-                "SELECT value FROM ItemTable WHERE key = ?", (_KEY,)
-            ).fetchone()
-        except sqlite3.Error:
+            with connect_read(db) as con:
+                row = con.execute(
+                    "SELECT value FROM ItemTable WHERE key = ?", (_KEY,)
+                ).fetchone()
+        except (sqlite3.Error, OSError) as exc:
+            self.discovery_warning(exc)
             return []
-        finally:
-            con.close()
         if not row or not row[0]:
             return []
         out: list[Session] = []
         try:
             entries = _parse_vscdb_entries(row[0])
-        except (ValueError, IndexError):
+            if not entries:
+                self.discovery_warning("no readable IDE summaries")
+        except (ValueError, IndexError) as exc:
+            self.discovery_warning(exc)
             return []
         for uid, inner in entries:
             sess = self._build_session(
@@ -491,10 +514,14 @@ class AntigravityAdapter(Adapter):
             return []
         try:
             data = pb.read_bytes()
-        except OSError:
+        except OSError as exc:
+            self.discovery_warning(exc)
             return []
         out: list[Session] = []
-        for uid, inner in _parse_pb_entries(data):
+        entries = _parse_pb_entries(data)
+        if data and not entries:
+            self.discovery_warning("no readable companion summaries")
+        for uid, inner in entries:
             sess = self._build_session(
                 uid=uid,
                 inner=inner,
@@ -514,17 +541,21 @@ class AntigravityAdapter(Adapter):
         # the .md alongside is the full document. We treat them as ``user``
         # turns so the heuristic namer (which only inspects user messages) can
         # use them too.
+        if not session.id or session.id in (".", "..") or Path(session.id).name != session.id:
+            return []
         brain = _BRAIN_DIR / session.id
-        if not brain.is_dir():
+        if brain.is_symlink() or not brain.is_dir():
             return []
 
         msgs: list[Message] = []
 
         # 1) Short, agent-authored summaries first — high signal density.
         for meta in sorted(brain.glob("*.metadata.json")):
+            if meta.is_symlink():
+                continue
             try:
                 data = json.loads(meta.read_text("utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 continue
             if not isinstance(data, dict):
                 continue
@@ -541,7 +572,7 @@ class AntigravityAdapter(Adapter):
 
         # 2) Full markdown bodies — fuller context for LLM namers.
         for md in sorted(brain.glob("*.md")):
-            if md.name.endswith(".metadata.json"):
+            if md.is_symlink():
                 continue
             try:
                 text = md.read_text("utf-8", errors="replace").strip()
@@ -570,10 +601,7 @@ class AntigravityAdapter(Adapter):
 
     def _set_title_vscdb(self, session: Session, title: str) -> None:
         db = session.meta["db"]
-        con = connect_write(db)
-        con.isolation_level = None
-        try:
-            con.execute("BEGIN IMMEDIATE")
+        with connect_write(db) as con:
             row = con.execute(
                 "SELECT value FROM ItemTable WHERE key = ?", (_KEY,)
             ).fetchone()
@@ -586,12 +614,6 @@ class AntigravityAdapter(Adapter):
             )
             if r.rowcount < 1:
                 raise RuntimeError("trajectorySummaries update affected no rows")
-            con.commit()
-        except Exception:
-            con.rollback()
-            raise
-        finally:
-            con.close()
 
     def _set_title_companion(self, session: Session, title: str) -> None:
         # Atomic-rename write: build new bytes, write to sibling tmp, replace.
@@ -599,16 +621,7 @@ class AntigravityAdapter(Adapter):
         # handle on the file on Windows, the replace can fail — see module
         # caveat. We don't try to open the original for writing, only read it.
         pb_path = Path(session.meta["pb"])
-        data = pb_path.read_bytes()
+        data = util.read_regular(pb_path)
         new_data = _rewrite_pb_summary(data, session.id, title)
         _confirm_summary(_parse_pb_entries(new_data), session.id, title)
-        fd, tmp = tempfile.mkstemp(prefix=f".{pb_path.name}.", dir=pb_path.parent)
-        try:
-            with os.fdopen(fd, "wb") as output:
-                output.write(new_data)
-            os.chmod(tmp, stat.S_IMODE(pb_path.stat().st_mode))
-            if pb_path.read_bytes() != data:
-                raise RuntimeError("Antigravity summary file changed during rename")
-            os.replace(tmp, pb_path)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
+        util.atomic_write(pb_path, new_data, expected=data)

@@ -8,8 +8,8 @@ quietly respects titles a user edits by hand — until the conversation moves on
 from __future__ import annotations
 
 import json
+import math
 import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -23,14 +23,49 @@ class StateStore:
         self.path = path or util.state_path()
         self._data: dict[str, Any] = {}
         self._loaded = False
+        self._version: tuple[int, int, int] | None = None
+
+    def _disk_version(self) -> tuple[int, int, int] | None:
+        try:
+            info = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_ino, info.st_size, info.st_mtime_ns
 
     def load(self) -> None:
-        if self.path.exists():
-            try:
-                self._data = json.loads(self.path.read_text("utf-8"))
-            except (json.JSONDecodeError, OSError):
-                self._data = {}
+        try:
+            with self.path.open("r", encoding="utf-8") as source:
+                info = os.fstat(source.fileno())
+                self._version = info.st_ino, info.st_size, info.st_mtime_ns
+                self._data = util.json_object(source.read())
+        except FileNotFoundError:
+            self._version = None
+            self._data = {}
+        except (ValueError, RecursionError) as exc:
+            util.log(f"invalid state at {self.path}: {exc}", level="warn")
+            self._data = {}
+        except OSError as exc:
+            # Never overwrite an unreadable store with a fresh, empty one.
+            util.log(f"could not read state at {self.path}: {exc}", level="warn")
+            self._data = {}
+            self._loaded = False
+            return
         self._loaded = True
+
+    def prepare_pass(self) -> None:
+        """Pick up changes from one-shot commands between daemon passes."""
+        if self._loaded and self._disk_version() != self._version:
+            self.load()
+        self._require_writable_store()
+
+    def _require_writable_store(self) -> None:
+        self._ensure()
+        if not self._loaded or self.path.is_symlink():
+            raise OSError(f"cannot safely update state at {self.path}")
+
+    def tracked_count(self) -> int:
+        self._ensure()
+        return sum(isinstance(e, dict) for b in self._tools().values() for e in b.values())
 
     def _ensure(self) -> None:
         if not self._loaded:
@@ -47,7 +82,8 @@ class StateStore:
         bucket = self._data.get(tool)
         if not isinstance(bucket, dict):
             return None
-        return bucket.get(sid)
+        entry = bucket.get(sid)
+        return entry if isinstance(entry, dict) else None
 
     def renamed_count(self, tool: str) -> int:
         """How many of `tool`'s sessions rename has renamed (have renamed_at)."""
@@ -63,6 +99,8 @@ class StateStore:
         if not isinstance(bucket, dict):
             bucket = self._data[tool] = {}
         entry = bucket.setdefault(sid, {})
+        if not isinstance(entry, dict):
+            entry = bucket[sid] = {}
         entry.update(fields)
 
     def prune(self, alive: set[tuple[str, str]], healthy: set[str]) -> None:
@@ -105,9 +143,12 @@ class StateStore:
             return None
         b = meta.get("baseline_ts")
         try:
-            return float(b) if b is not None else None
-        except (TypeError, ValueError):
-            return None
+            value = float(b)
+            if not isinstance(b, bool) and math.isfinite(value) and value >= 0:
+                return value
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return None
 
     def set_baseline(self, ts: float) -> None:
         self._ensure()
@@ -126,14 +167,10 @@ class StateStore:
         return ts
 
     def save(self) -> None:
-        self._ensure()
+        self._require_writable_store()
+        if self._disk_version() != self._version:
+            raise OSError(f"state changed during pass: {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic write so a crash mid-write never corrupts state.
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(self._data, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        data = json.dumps(self._data, ensure_ascii=False, indent=2, allow_nan=False)
+        util.atomic_write(self.path, data.encode("utf-8"))
+        self._version = self._disk_version()

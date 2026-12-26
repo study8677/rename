@@ -30,6 +30,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .. import util
 from ..models import Message, Session
 from .base import Adapter
 
@@ -70,7 +71,12 @@ def _discover_chats() -> list[Path]:
     seen: set[Path] = set()
     out: list[Path] = []
     for p in chats:
-        rp = p.resolve()
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            rp = p.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
         if rp in seen:
             continue
         seen.add(rp)
@@ -94,13 +100,13 @@ class AiderAdapter(Adapter):
                 continue
             if last_active < since:
                 continue
-            sid = str(chat.parent.resolve()).replace("/", "_")
+            sid = str(chat.parent).replace("/", "_")
             title_sidecar = chat.with_suffix(chat.suffix + ".title")
             title = None
-            if title_sidecar.exists():
+            if not title_sidecar.is_symlink() and title_sidecar.is_file():
                 try:
                     title = title_sidecar.read_text("utf-8").strip() or None
-                except OSError:
+                except (OSError, UnicodeError):
                     pass
             out.append(
                 Session(
@@ -133,4 +139,4 @@ class AiderAdapter(Adapter):
         # Aider has no native title slot. Persist to a sidecar file so the
         # name sticks in `rename list` across scans.
         sidecar = Path(session.meta["sidecar"])
-        sidecar.write_text(title, "utf-8")
+        util.atomic_write(sidecar, title.encode("utf-8"))

@@ -14,7 +14,7 @@ NAMER_NAMES = ("auto", "heuristic", "claude", "codex", "anthropic", "openai")
 
 def get_namer(cfg: Config) -> Namer:
     """Build the configured namer, falling back to heuristic if unavailable."""
-    choice = (cfg.namer or "auto").lower()
+    choice = cfg.namer.strip().lower() if isinstance(cfg.namer, str) else "heuristic"
 
     if choice == "auto":
         # No API key needed: reuse a CLI the user is already logged into.

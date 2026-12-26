@@ -30,6 +30,14 @@ def all_adapters() -> list[Adapter]:
     return [cls() for cls in _REGISTRY.values()]
 
 
+def is_available(adapter: Adapter) -> bool:
+    try:
+        return adapter.available()
+    except (OSError, RuntimeError) as exc:
+        util.log(f"{adapter.name}: cannot check availability: {exc}", level="warn")
+        return False
+
+
 def get_adapters(cfg: Config) -> list[Adapter]:
     """Instantiate the configured adapters whose data is present locally."""
     out: list[Adapter] = []
@@ -39,7 +47,7 @@ def get_adapters(cfg: Config) -> list[Adapter]:
             util.log(f"unknown tool '{name}' in config", level="warn")
             continue
         adapter = cls()
-        if adapter.available():
+        if is_available(adapter):
             out.append(adapter)
         else:
             util.log(f"{name}: no local data found, skipping", level="debug")

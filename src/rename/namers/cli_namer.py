@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 from .. import util
 from .base import INSTRUCTION, Namer, build_excerpt
@@ -69,12 +70,15 @@ def _run(
             argv,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
             timeout=_TIMEOUT,
             env=merged,
             cwd=cwd,
         )
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        util.log(f"{argv[0]} namer call failed: {exc}", level="debug")
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        util.log(f"{argv[0]} namer call failed: {type(exc).__name__}", level="debug")
         return None
 
 
@@ -96,7 +100,10 @@ def _run_ephemeral(
 class CliNamer(Namer):
     def __init__(self, name: str, options: dict | None = None):
         self.name = name  # "claude" or "codex"
-        self.options = options or {}
+        self.options = {
+            key: value.strip() for key, value in (options or {}).items()
+            if isinstance(value, str) and value.isprintable()
+        }
 
     def available(self) -> bool:
         return shutil.which(self.name) is not None
@@ -125,7 +132,7 @@ class CliNamer(Namer):
             return None
         if proc.returncode != 0:
             util.log(
-                f"claude namer exited {proc.returncode}: {proc.stderr.strip()[:160]}",
+                f"claude namer exited {proc.returncode}",
                 level="debug",
             )
             return None
@@ -157,25 +164,27 @@ class CliNamer(Namer):
                 return None
             if proc.returncode != 0:
                 util.log(
-                    f"codex namer exited {proc.returncode}: "
-                    f"{proc.stderr.strip()[:160]}",
+                    f"codex namer exited {proc.returncode}",
                     level="debug",
                 )
                 return None
             try:
-                text = open(out_path, encoding="utf-8", errors="replace").read()
+                text = Path(out_path).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 return None
             lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
             return lines[-1] if lines else None
         finally:
-            if os.path.exists(out_path):
-                os.unlink(out_path)
+            Path(out_path).unlink(missing_ok=True)
 
     def generate(self, messages, *, old_title=None, cwd=None, tool=None):
         prompt = self._prompt(messages)
         if not prompt:
             return None
-        if self.name == "codex":
-            return self._generate_codex(prompt)
-        return self._generate_claude(prompt)
+        try:
+            if self.name == "codex":
+                return self._generate_codex(prompt)
+            return self._generate_claude(prompt)
+        except OSError as exc:
+            util.log(f"{self.name} namer file error: {exc}", level="debug")
+            return None
