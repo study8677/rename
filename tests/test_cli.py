@@ -107,6 +107,36 @@ def test_search_json_output(capsys, monkeypatch):
     assert data[0]["cwd"] == "/home/me/proj"
 
 
+@pytest.mark.parametrize(
+    ("flag", "value"), [("--days", "-1"), ("--days", "-90"), ("--limit", "-1")]
+)
+def test_search_rejects_negative_values_before_discovery(
+    flag, value, monkeypatch, capsys
+):
+    discovered = []
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: discovered.append(True) or [])
+    with pytest.raises(SystemExit) as exit:
+        cli.main(["search", "deploy", flag, value])
+    assert exit.value.code == 2
+    assert flag in capsys.readouterr().err
+    assert discovered == []
+
+
+def test_search_accepts_zero_days_and_zero_limit(capsys, monkeypatch):
+    now = time.time()
+    # Older than the 90-day default: ``--days 0`` must include it, proving
+    # unrestricted history rather than the default window.
+    sessions = [Session("fake", "s1", "deploy notes", last_active=now - 400 * 86400)]
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+
+    args = cli.build_parser().parse_args(["search", "deploy", "--days", "0", "--limit", "0"])
+    assert (args.days, args.limit) == (0, 0)
+    assert cli.cmd_search(args) == 0
+    out = capsys.readouterr().out
+    assert "1 match" in out  # --days 0 searched all history
+    assert "deploy notes" not in out  # --limit 0 shows no rows
+
+
 def test_highlight_alignment_ascii_unicode_repeated_and_empty(monkeypatch):
     monkeypatch.setattr(cli, "_c", lambda s, code: f"[{s}]")
 
@@ -437,6 +467,120 @@ def test_search_mixed_adapters_preserve_matches_and_empty_success(capsys, monkey
     assert rc == 0
     assert "alpha: search failed: db locked" in captured.err
     assert json.loads(captured.out) == []
+
+
+def test_negative_batch_limit_rejected_for_all_run_forms(capsys):
+    parser = cli.build_parser()
+    for argv in (
+        ["once", "--limit", "-1"],
+        ["run", "--once", "--limit", "-1"],
+        ["run", "--limit", "-2"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(argv)
+        assert exc.value.code == 2
+        assert "--limit must be 0 (unlimited) or a positive integer" in capsys.readouterr().err
+
+
+def test_zero_and_positive_batch_limits_accepted_for_all_run_forms():
+    parser = cli.build_parser()
+    for argv, expected in (
+        (["once", "--limit", "0"], 0),
+        (["run", "--once", "--limit", "0"], 0),
+        (["run", "--limit", "0"], 0),
+        (["once", "--limit", "2"], 2),
+        (["run", "--once", "--limit", "2"], 2),
+        (["run", "--limit", "2"], 2),
+    ):
+        assert parser.parse_args(argv).limit == expected
+
+
+def test_trunc_match_keeps_late_query_visible():
+    assert cli.trunc_match("Deploy notes", "deploy", 50) == "Deploy notes"
+
+    near_edge = "a" * 48 + "deploy"
+    rendered_edge = cli.trunc_match(near_edge, "deploy", 50)
+    assert "deploy" in rendered_edge
+    assert len(rendered_edge) <= 50
+
+    late = "x" * 55 + "deploy" + " tail"
+    rendered_late = cli.trunc_match(late, "deploy", 50)
+    assert "deploy" in rendered_late
+    assert rendered_late.startswith("…")
+    assert len(rendered_late) <= 50
+
+    # 49-char trailing query fits in width 50 with only a leading ellipsis.
+    trailing_49 = "a" * 49
+    rendered_49 = cli.trunc_match("prefix " + trailing_49, trailing_49, 50)
+    assert rendered_49 == "…" + trailing_49
+    assert len(rendered_49) == 50
+
+    # Expanding lowercase prefix (Turkish İ -> i + combining dot) must map back
+    # to original-title offsets so the trailing match stays visible.
+    dotted_prefix = "\u0130" * 50 + "deploy"
+    rendered_unicode = cli.trunc_match(dotted_prefix, "deploy", 50)
+    assert rendered_unicode.endswith("deploy")
+    assert rendered_unicode.startswith("…")
+    assert len(rendered_unicode) == 50
+
+    # Contextual Greek final sigma lowercases differently over the whole string
+    # ("ΟΣ".lower() == "ος") than per-character ("Ο".lower() + "Σ".lower() == "οσ").
+    sigma_title = "x" * 55 + " \u039f\u03a3"
+    rendered_sigma = cli.trunc_match(sigma_title, "\u039f\u03a3", 50)
+    assert rendered_sigma.endswith(" \u039f\u03a3")
+    assert rendered_sigma.startswith("…")
+    assert len(rendered_sigma) == 50
+
+    # Repeated match keeps the first occurrence visible cleanly.
+    repeated = "deploy " + "x" * 60 + " deploy"
+    rendered_repeated = cli.trunc_match(repeated, "deploy", 50)
+    assert rendered_repeated.startswith("deploy ")
+    assert rendered_repeated.endswith("…")
+    assert len(rendered_repeated) == 50
+
+    repeated_late = "a" * 55 + "deploy mid deploy"
+    rendered_repeated_late = cli.trunc_match(repeated_late, "deploy", 50)
+    assert "deploy" in rendered_repeated_late
+    assert len(rendered_repeated_late) <= 50
+
+    # 49-char query in the middle stays completely intact with a single ellipsis.
+    mid_49 = "m" * 49
+    rendered_mid_49 = cli.trunc_match("pre" + mid_49 + "post", mid_49, 50)
+    assert rendered_mid_49 == "…" + mid_49
+    assert len(rendered_mid_49) == 50
+
+    # 50-char query at the start keeps the full match with no leading ellipsis.
+    exact_50 = "q" * 50
+    rendered_start_50 = cli.trunc_match(exact_50 + " tail", exact_50, 50)
+    assert rendered_start_50 == exact_50
+    assert not rendered_start_50.startswith("…")
+    assert len(rendered_start_50) == 50
+
+    # 50-char query in the middle keeps the full match with no ellipses.
+    rendered_mid_50 = cli.trunc_match("pre " + exact_50 + " post", exact_50, 50)
+    assert rendered_mid_50 == exact_50
+    assert len(rendered_mid_50) == 50
+
+
+def test_search_terminal_output_highlights_49_and_50_char_matches(capsys, monkeypatch):
+    now = time.time()
+    mid_49 = "m" * 49
+    exact_50 = "q" * 50
+    sessions = [
+        Session("fake", "s1", "pre" + mid_49 + "post", last_active=now - 10),
+        Session("fake", "s2", exact_50 + " trailing", last_active=now - 20),
+    ]
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+    monkeypatch.setattr(cli, "_tty", lambda: True)
+
+    assert cli.cmd_search(_args(query=mid_49)) == 0
+    out_49 = capsys.readouterr().out
+    assert f"…\033[1;33m{mid_49}\033[0m" in out_49
+
+    assert cli.cmd_search(_args(query=exact_50)) == 0
+    out_50 = capsys.readouterr().out
+    assert f"\033[1;33m{exact_50}\033[0m" in out_50
+    assert f"…\033[1;33m{exact_50}" not in out_50
 
 
 @pytest.mark.parametrize("command", [["list"], ["search", "deploy"], ["stats"]])

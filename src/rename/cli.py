@@ -47,6 +47,58 @@ def trunc(text: str, width: int) -> str:
     return text
 
 
+def _find_ci_span(text: str, query: str) -> tuple[int, int] | None:
+    """Return (start, end) indices in ``text`` for a case-insensitive match of ``query``."""
+    lowered = text.lower()
+    q_low = query.lower()
+    pos = lowered.find(q_low)
+    if pos < 0:
+        return None
+    origins: list[int] = []
+    for i, ch in enumerate(text):
+        origins.extend([i] * len(ch.lower()))
+    if len(origins) != len(lowered):
+        return max(0, min(pos, len(text) - 1)), min(len(text), pos + len(q_low))
+    return origins[pos], origins[pos + len(q_low) - 1] + 1
+
+
+def trunc_match(text: str, query: str, width: int = 50) -> str:
+    """Truncate ``text`` to ``width`` characters while keeping ``query`` visible."""
+    text = (text or "—").replace("\n", " ")
+    if len(text) <= width or not query:
+        return trunc(text, width)
+    span = _find_ci_span(text, query)
+    if span is None:
+        return trunc(text, width)
+    start_idx, end_idx = span
+    match_len = end_idx - start_idx
+    if end_idx <= width - 1:
+        return trunc(text, width)
+    if len(text) - start_idx <= width - 1:
+        return "…" + text[len(text) - (width - 1) :]
+    if match_len == width:
+        return text[start_idx:end_idx]
+    if match_len == width - 1:
+        if start_idx == 0:
+            return text[start_idx:end_idx] + "…"
+        return "…" + text[start_idx:end_idx]
+    if match_len > width:
+        if start_idx == 0:
+            return text[: width - 1] + "…"
+        return "…" + text[start_idx : start_idx + max(1, width - 2)] + "…"
+    pad = (width - 2 - match_len) // 2
+    start = max(0, start_idx - pad)
+    end = start + width - 2
+    if start == 0:
+        end = min(len(text), width - 1)
+    elif end >= len(text):
+        end = len(text)
+        start = max(0, end - (width - 1))
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return prefix + text[start:end] + suffix
+
+
 # --------------------------------------------------------------------------- #
 # wiring
 # --------------------------------------------------------------------------- #
@@ -297,6 +349,21 @@ def cmd_uninstall(args) -> int:
     return service.uninstall()
 
 
+def _nonnegative_int(value: str) -> int:
+    """argparse type for counts and lookbacks: a negative value is a usage error.
+
+    ``--limit -1`` used to slice all but the last row, and ``--days -1`` put the
+    cutoff a day in the future, so both are rejected before any adapter runs.
+    """
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return number
+
+
 def _highlight(text: str, query: str) -> str:
     """Bold-yellow every case-insensitive occurrence of query in text."""
     if not query:
@@ -412,7 +479,7 @@ def cmd_search(args) -> int:
     for _last_active, label, s, snippet in shown:
         when = util.fmt_dur(s.idle_seconds(now))
         loc = dim("  " + os.path.basename(s.cwd.rstrip("/"))) if s.cwd else ""
-        title = _highlight(trunc(s.title or "—", 50), args.query)
+        title = _highlight(trunc_match(s.title or "—", args.query, 50), args.query)
         print(f"  {label:<12} {when:>5}  {title}{loc}")
         if snippet:
             print(f"               {dim('…')} {_highlight(snippet, args.query)}")
@@ -537,6 +604,19 @@ def _add_common(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("-v", "--verbose", action="store_true", help="verbose logging")
 
 
+def _non_negative_int(value: str) -> int:
+    """Parse a non-negative integer CLI option, rejecting negative values."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(
+            f"--limit must be 0 (unlimited) or a positive integer, got {parsed}"
+        )
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rename",
@@ -555,7 +635,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(pr)
     pr.add_argument("--once", action="store_true", help="single pass, then exit")
     pr.add_argument("--interval", type=int, metavar="SEC", help="seconds between passes")
-    pr.add_argument("--limit", type=int, metavar="N", help="max sessions to rename per pass")
+    pr.add_argument(
+        "--limit", type=_non_negative_int, metavar="N", help="max sessions to rename per pass"
+    )
     pr.add_argument("--dry-run", action="store_true", help="log changes without writing")
     pr.add_argument(
         "--all", action="store_true", help="with --once: rename ALL eligible sessions now"
@@ -569,7 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     po = sub.add_parser("once", help="single pass, then exit (alias for `run --once`)")
     _add_common(po)
-    po.add_argument("--limit", type=int, metavar="N", help="max sessions to rename")
+    po.add_argument("--limit", type=_non_negative_int, metavar="N", help="max sessions to rename")
     po.add_argument("--dry-run", action="store_true", help="log changes without writing")
     po.add_argument(
         "--all",
@@ -610,9 +692,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="limit to specific tool(s); repeatable",
     )
     psr.add_argument(
-        "--days", type=int, default=90, help="how far back to search (default: 90)"
+        "--days",
+        type=_nonnegative_int,
+        default=90,
+        help="how far back to search (default: 90, 0 = all)",
     )
-    psr.add_argument("--limit", type=int, default=30, help="max results to show")
+    psr.add_argument("--limit", type=_nonnegative_int, default=30, help="max results to show")
     psr.add_argument("--json", action="store_true", help="output JSON instead of a table")
     psr.add_argument("-v", "--verbose", action="store_true", help="verbose logging")
     psr.set_defaults(func=cmd_search)
