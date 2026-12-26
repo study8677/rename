@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import os
 import plistlib
-import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import util
@@ -45,30 +45,42 @@ def _passthrough_env() -> dict[str, str]:
     return env
 
 
-def install() -> int:
-    if sys.platform == "darwin":
-        return _install_launchd()
-    if sys.platform.startswith("linux"):
-        return _install_systemd()
-    if sys.platform == "win32":
-        return _install_windows()
-    util.log(
-        f"auto-install unsupported on {sys.platform}; "
-        "run `rename run` under your own process manager.",
-        level="warn",
+def _run(argv: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv, capture_output=True, text=True, errors="replace", timeout=30, env=env,
     )
-    return 1
+
+
+def _check(result: subprocess.CompletedProcess[str], action: str) -> None:
+    if result.returncode:
+        detail = (result.stderr or "").strip() or result.returncode
+        raise OSError(f"{action} failed: {detail}")
+
+
+def _manage(installing: bool) -> int:
+    try:
+        if sys.platform == "darwin":
+            return _install_launchd() if installing else _uninstall_launchd()
+        if sys.platform.startswith("linux"):
+            return _install_systemd() if installing else _uninstall_systemd()
+        if sys.platform == "win32":
+            return _install_windows() if installing else _uninstall_windows()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        util.log(f"service management failed: {exc}", level="error")
+        return 1
+    if installing:
+        util.log(f"auto-install unsupported on {sys.platform}, run `rename run`.", level="warn")
+        return 1
+    util.log(f"nothing to uninstall on {sys.platform}")
+    return 0
+
+
+def install() -> int:
+    return _manage(True)
 
 
 def uninstall() -> int:
-    if sys.platform == "darwin":
-        return _uninstall_launchd()
-    if sys.platform.startswith("linux"):
-        return _uninstall_systemd()
-    if sys.platform == "win32":
-        return _uninstall_windows()
-    util.log(f"nothing to uninstall on {sys.platform}")
-    return 0
+    return _manage(False)
 
 
 # -- macOS / launchd -------------------------------------------------------- #
@@ -87,16 +99,10 @@ def _install_launchd() -> int:
         "StandardErrorPath": str(log),
         "EnvironmentVariables": _passthrough_env(),
     }
-    with open(plist, "wb") as fh:
-        plistlib.dump(spec, fh)
-    plist.chmod(0o600)  # may embed API keys — keep it owner-only
-    subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
-    res = subprocess.run(
-        ["launchctl", "load", "-w", str(plist)], capture_output=True, text=True
-    )
-    if res.returncode != 0:
-        util.log(f"launchctl load failed: {res.stderr.strip()}", level="warn")
-        return 1
+    util.atomic_write(plist, plistlib.dumps(spec), private=True)
+    # Unload is best-effort on first installation.
+    _run(["launchctl", "unload", str(plist)])
+    _check(_run(["launchctl", "load", "-w", str(plist)]), "launchctl load")
     util.log(f"installed launchd agent → {plist}")
     util.log(f"logs → {log}")
     return 0
@@ -107,22 +113,42 @@ def _uninstall_launchd() -> int:
     if not plist.exists():
         util.log("no launchd agent installed")
         return 0
-    subprocess.run(["launchctl", "unload", "-w", str(plist)], capture_output=True)
+    result = _run(["launchctl", "unload", "-w", str(plist)])
+    if result.returncode:
+        # The GUI may already have unloaded it. Confirm absence before removal.
+        jobs = _run(["launchctl", "list"])
+        _check(jobs, "launchctl list")
+        if any(line.split()[-1:] == [LABEL] for line in jobs.stdout.splitlines()):
+            _check(result, "launchctl unload")
     plist.unlink()
     util.log(f"removed {plist}")
     return 0
 
 
 # -- Linux / systemd -------------------------------------------------------- #
+def _unit_quote(value: str) -> str:
+    """One systemd word with C escapes and literal percent specifiers."""
+    escapes = {'"': r'\"', '\\': r'\\', '%': '%%'}
+    return '"' + "".join(
+        f"\\x{ord(c):02x}" if ord(c) < 32 or ord(c) == 127 else escapes.get(c, c)
+        for c in value
+    ) + '"'
+
+
 def _install_systemd() -> int:
     unit = _systemd_unit()
     unit.parent.mkdir(parents=True, exist_ok=True)
-    exec_start = " ".join(shlex.quote(a) for a in _program_args())
+    # The ':' executable prefix disables systemd's $VARIABLE expansion.
+    exe, *args = _program_args()
+    # Even escaped quotes, backslashes and ASCII controls are invalid in argv[0].
+    if any(c in "'\"\\" or ord(c) < 32 or ord(c) == 127 for c in exe):
+        args.insert(0, exe)
+        exe = "/usr/bin/env"
+    exec_start = " ".join(_unit_quote(arg) for arg in [":" + exe, *args])
     env_lines = "\n".join(
-        f'Environment="{k}={v}"' for k, v in _passthrough_env().items()
+        "Environment=" + _unit_quote(f"{k}={v}") for k, v in _passthrough_env().items()
     )
-    unit.write_text(
-        f"""[Unit]
+    spec = f"""[Unit]
 Description=rename — auto-rename idle AI coding sessions
 After=default.target
 
@@ -135,31 +161,31 @@ RestartSec=30
 
 [Install]
 WantedBy=default.target
-""",
-        "utf-8",
-    )
-    subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
-    res = subprocess.run(
-        ["systemctl", "--user", "enable", "--now", "rename.service"],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode != 0:
-        util.log(f"systemctl enable failed: {res.stderr.strip()}", level="warn")
-        return 1
+"""
+    util.atomic_write(unit, spec.encode("utf-8"), private=True)
+    _check(_run(["systemctl", "--user", "daemon-reload"]), "systemctl daemon-reload")
+    _check(_run(["systemctl", "--user", "enable", "--now", "rename.service"]),
+           "systemctl enable")
     util.log(f"installed systemd user service → {unit}")
     return 0
 
 
 def _uninstall_systemd() -> int:
-    subprocess.run(
-        ["systemctl", "--user", "disable", "--now", "rename.service"],
-        capture_output=True,
-    )
     unit = _systemd_unit()
-    if unit.exists():
-        unit.unlink()
-    subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+    if not unit.exists():
+        util.log("no systemd user service installed")
+        return 0
+    ctl = ["systemctl", "--user"]
+    result = _run([*ctl, "disable", "--now", unit.name])
+    if result.returncode:
+        # An interrupted install can leave a disabled unit unknown to the manager.
+        active = _run([*ctl, "is-active", unit.name])
+        enabled = _run([*ctl, "is-enabled", unit.name])
+        if not (active.returncode in (3, 4) and active.stdout.strip() in ("inactive", "unknown")
+                and enabled.stdout.strip() in ("disabled", "not-found")):
+            _check(result, "systemctl disable")
+    unit.unlink()
+    _check(_run(["systemctl", "--user", "daemon-reload"]), "systemctl daemon-reload")
     util.log("removed systemd user service")
     return 0
 
@@ -182,12 +208,13 @@ def _pythonw() -> str:
     return str(pyw if pyw.exists() else exe)
 
 
-def _ps(script: str) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True,
-        text=True,
-    )
+def _ps(script: str, **paths: str) -> subprocess.CompletedProcess[str]:
+    result = _run([
+        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference = 'Stop'; " + script,
+    ], env={**os.environ, **paths})
+    _check(result, "PowerShell")
+    return result
 
 
 def _install_windows() -> int:
@@ -201,45 +228,24 @@ def _install_windows() -> int:
     log = util.log_path()
     log.parent.mkdir(parents=True, exist_ok=True)
 
-    def q(p: object) -> str:  # single-quote-safe for a PowerShell '...' literal
-        return str(p).replace("'", "''")
-
-    script = (
-        "$ws = New-Object -ComObject WScript.Shell; "
-        f"$s = $ws.CreateShortcut('{q(lnk)}'); "
-        f"$s.TargetPath = '{q(pyw)}'; "
-        "$s.Arguments = '-m rename run'; "
-        f"$s.WorkingDirectory = '{q(Path.home())}'; "
-        "$s.WindowStyle = 7; "
-        "$s.Description = 'rename - auto-rename idle AI coding sessions'; "
-        "$s.Save()"
-    )
-    res = _ps(script)
-    if res.returncode != 0:
-        util.log(
-            f"failed to create Startup shortcut: {res.stderr.strip() or res.returncode}",
-            level="warn",
+    # Keep all path data (including PowerShell's Unicode quotes) out of script text.
+    with tempfile.TemporaryDirectory(dir=startup) as folder:
+        temp = Path(folder) / lnk.name
+        _ps(
+            "$ws = New-Object -ComObject WScript.Shell; "
+            "$s = $ws.CreateShortcut($env:RENAME_LNK); "
+            "$s.TargetPath = $env:RENAME_PYW; "
+            "$s.Arguments = '-m rename run'; "
+            "$s.WorkingDirectory = $env:RENAME_HOME; "
+            "$s.WindowStyle = 7; "
+            "$s.Description = 'rename - auto-rename idle AI coding sessions'; "
+            "$s.Save()",
+            RENAME_LNK=str(temp), RENAME_PYW=pyw, RENAME_HOME=str(Path.home()),
         )
-        return 1
-
-    # Start it now too, fully detached and with no console window. The child
-    # inherits its own copy of the log handle, so we close ours right after.
-    DETACHED_PROCESS = 0x00000008
-    try:
-        log_fh = open(log, "a", buffering=1)
-        try:
-            subprocess.Popen(
-                [pyw, "-m", "rename", "run"],
-                stdout=log_fh,
-                stderr=log_fh,
-                stdin=subprocess.DEVNULL,
-                creationflags=DETACHED_PROCESS,
-                close_fds=True,
-            )
-        finally:
-            log_fh.close()
-    except OSError as e:
-        util.log(f"shortcut installed but could not start now: {e}", level="warn")
+        util.atomic_write(lnk, temp.read_bytes())
+    # Let Windows launch the same shortcut it will use at sign-in.
+    if not _running_daemon_count():
+        _ps("Start-Process -FilePath $env:RENAME_LNK", RENAME_LNK=str(lnk))
 
     util.log(f"installed Startup shortcut → {lnk}")
     util.log("rename will start automatically when you sign in.")
@@ -247,53 +253,58 @@ def _install_windows() -> int:
     return 0
 
 
+# Match only our exact daemon invocation in this login session. In particular
+# an unrelated Python process with the command in an argument must survive.
+_DAEMONS = (
+    "Get-CimInstance Win32_Process -Filter "
+    "\"Name='pythonw.exe' or Name='python.exe'\" | "
+    "Where-Object { $_.SessionId -eq (Get-Process -Id $PID).SessionId "
+    r"""-and $_.CommandLine -match '^(?:"[^"]+"|\S+)\s+-m\s+rename\s+run\s*$' }"""
+)
+
+
 def _running_daemon_count() -> int:
-    res = _ps(
-        "@(Get-CimInstance Win32_Process -Filter "
-        "\"Name='pythonw.exe' or Name='python.exe'\" | "
-        "Where-Object { $_.CommandLine -like '*-m rename run*' }).Count"
-    )
-    try:
-        return int((res.stdout or "0").strip() or "0")
-    except ValueError:
-        return 0
+    res = _ps(f"@({_DAEMONS}).Count")
+    return int(res.stdout.strip())
 
 
 def _uninstall_windows() -> int:
     lnk = _windows_shortcut()
-    removed = False
-    if lnk.exists():
-        try:
-            lnk.unlink()
-            removed = True
-        except OSError as e:
-            util.log(f"could not remove shortcut: {e}", level="warn")
-    # Best-effort: stop a daemon a previous sign-in may have started.
-    _ps(
-        "Get-CimInstance Win32_Process -Filter "
-        "\"Name='pythonw.exe' or Name='python.exe'\" | "
-        "Where-Object { $_.CommandLine -like '*-m rename run*' } | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
-    )
-    util.log("removed Startup shortcut" if removed else "no Startup shortcut installed")
+    if not lnk.exists():
+        util.log("no Startup shortcut installed")
+        return 0
+    _ps(_DAEMONS + " | ForEach-Object { "
+        "Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+    lnk.unlink()
+    util.log("removed Startup shortcut")
     return 0
 
 
 def status_line() -> str:
+    try:
+        return _status_line()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        util.log(f"cannot query service status: {exc}", level="warn")
+        return "daemon: unknown"
+
+
+def _status_line() -> str:
     if sys.platform == "darwin":
         if not _launch_agent_plist().exists():
             return "daemon: not installed (launchd)"
-        res = subprocess.run(["launchctl", "list"], capture_output=True, text=True)
-        running = LABEL in (res.stdout or "")
+        res = _run(["launchctl", "list"])
+        _check(res, "launchctl list")
+        running = any(
+            len(cols := line.split()) == 3 and cols[2] == LABEL and cols[0].isdigit()
+            for line in res.stdout.splitlines()
+        )
         return f"daemon: {'running' if running else 'installed (not running)'} (launchd)"
     if sys.platform.startswith("linux"):
         if not _systemd_unit().exists():
             return "daemon: not installed (systemd)"
-        res = subprocess.run(
-            ["systemctl", "--user", "is-active", "rename.service"],
-            capture_output=True,
-            text=True,
-        )
+        res = _run(["systemctl", "--user", "is-active", "rename.service"])
+        if res.returncode not in (0, 3, 4):
+            _check(res, "systemctl is-active")
         return f"daemon: {res.stdout.strip() or 'unknown'} (systemd)"
     if sys.platform == "win32":
         if not _windows_shortcut().exists():
