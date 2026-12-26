@@ -512,3 +512,42 @@ def test_trunc_match_keeps_late_query_visible():
     rendered_repeated_late = cli.trunc_match(repeated_late, "deploy", 50)
     assert "deploy" in rendered_repeated_late
     assert len(rendered_repeated_late) <= 50
+
+    # 49-char query in the middle stays completely intact with a single ellipsis.
+    mid_49 = "m" * 49
+    rendered_mid_49 = cli.trunc_match("pre" + mid_49 + "post", mid_49, 50)
+    assert rendered_mid_49 == "…" + mid_49
+    assert len(rendered_mid_49) == 50
+
+    # 50-char query at the start keeps the full match with no leading ellipsis.
+    exact_50 = "q" * 50
+    rendered_start_50 = cli.trunc_match(exact_50 + " tail", exact_50, 50)
+    assert rendered_start_50 == exact_50
+    assert not rendered_start_50.startswith("…")
+    assert len(rendered_start_50) == 50
+
+    # 50-char query in the middle keeps the full match with no ellipses.
+    rendered_mid_50 = cli.trunc_match("pre " + exact_50 + " post", exact_50, 50)
+    assert rendered_mid_50 == exact_50
+    assert len(rendered_mid_50) == 50
+
+
+def test_search_terminal_output_highlights_49_and_50_char_matches(capsys, monkeypatch):
+    now = time.time()
+    mid_49 = "m" * 49
+    exact_50 = "q" * 50
+    sessions = [
+        Session("fake", "s1", "pre" + mid_49 + "post", last_active=now - 10),
+        Session("fake", "s2", exact_50 + " trailing", last_active=now - 20),
+    ]
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+    monkeypatch.setattr(cli, "_tty", lambda: True)
+
+    assert cli.cmd_search(_args(query=mid_49)) == 0
+    out_49 = capsys.readouterr().out
+    assert f"…\033[1;33m{mid_49}\033[0m" in out_49
+
+    assert cli.cmd_search(_args(query=exact_50)) == 0
+    out_50 = capsys.readouterr().out
+    assert f"\033[1;33m{exact_50}\033[0m" in out_50
+    assert f"…\033[1;33m{exact_50}" not in out_50

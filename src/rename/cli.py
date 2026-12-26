@@ -70,12 +70,20 @@ def trunc_match(text: str, query: str, width: int = 50) -> str:
     if span is None:
         return trunc(text, width)
     start_idx, end_idx = span
+    match_len = end_idx - start_idx
     if end_idx <= width - 1:
         return trunc(text, width)
     if len(text) - start_idx <= width - 1:
         return "…" + text[len(text) - (width - 1) :]
-    match_len = end_idx - start_idx
-    if match_len >= width - 2:
+    if match_len == width:
+        return text[start_idx:end_idx]
+    if match_len == width - 1:
+        if start_idx == 0:
+            return text[start_idx:end_idx] + "…"
+        return "…" + text[start_idx:end_idx]
+    if match_len > width:
+        if start_idx == 0:
+            return text[: width - 1] + "…"
         return "…" + text[start_idx : start_idx + max(1, width - 2)] + "…"
     pad = (width - 2 - match_len) // 2
     start = max(0, start_idx - pad)
