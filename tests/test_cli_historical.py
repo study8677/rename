@@ -12,7 +12,7 @@ from rename.config import Config
 @pytest.fixture
 def stub_run(monkeypatch):
     cfg = Config(namer="heuristic")
-    engine = Mock()
+    engine = Mock(last_pass_failed=False)
     engine.tick.return_value = (0, 0)
     setup = Mock()
     load = Mock(return_value=cfg)

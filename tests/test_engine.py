@@ -1,4 +1,5 @@
 import time
+from contextlib import closing
 
 import pytest
 
@@ -342,8 +343,7 @@ def test_baseline_does_not_block_new_activity(tmp_path):
     eng.tick()  # baseline set ≈ now, s is historical, skipped
     # Simulate the user touching the session right now — its last_active
     # moves well past the baseline.
-    time.sleep(0.05)  # nudge clock so last_active > baseline unambiguously
-    s.last_active = time.time()
+    s.last_active = eng.state.baseline() + 1
     eng.cfg.idle_seconds = 0  # otherwise "active" gate keeps it out
     renamed, _ = eng.tick()
     assert renamed == 1
@@ -372,17 +372,16 @@ def test_codex_indexed_title_persists_and_refreshes_end_to_end(tmp_path, monkeyp
     tid = "019e0000-0000-7000-8000-000000000099"
     old_ms = int((time.time() - 900) * 1000)
 
-    con = sqlite3.connect(db)
-    con.execute(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
-        "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
-    )
-    con.execute(
-        "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
-        (tid, "Check git status", str(rollout), old_ms, str(tmp_path), 0, "Check git status"),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
+            "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
+        )
+        con.execute(
+            "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
+            (tid, "Check git status", str(rollout), old_ms, str(tmp_path), 0, "Check git status"),
+        )
+        con.commit()
 
     rollout.write_text(
         json.dumps({"type": "session_meta", "payload": {"id": tid}}) + "\n"
@@ -407,6 +406,7 @@ def test_codex_indexed_title_persists_and_refreshes_end_to_end(tmp_path, monkeyp
     server_script.write_text(
         """\
 import json, os, sqlite3, sys, time
+from contextlib import closing
 from pathlib import Path
 
 root = Path(os.environ["CODEX_HOME"])
@@ -421,13 +421,11 @@ for raw in sys.stdin:
         p = msg["params"]
         with (root / "session_index.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"id": p["threadId"], "thread_name": p["name"]}) + "\\n")
-        con = sqlite3.connect(root / "state_5.sqlite")
-        con.execute(
-            "UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?",
-            (p["name"], int(time.time() * 1000), p["threadId"]),
-        )
-        con.commit()
-        con.close()
+        with closing(sqlite3.connect(root / "state_5.sqlite")) as con, con:
+            con.execute(
+                "UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?",
+                (p["name"], int(time.time() * 1000), p["threadId"]),
+            )
         print(json.dumps({"id": rid, "result": {}}), flush=True)
 """,
         encoding="utf-8",
@@ -453,17 +451,16 @@ for raw in sys.stdin:
     first_title = adapter.discover(0)[0].title
     assert first_title and "stripe" in first_title.lower()
     assert codex._indexed_titles(idx)[tid] == first_title
-    con = sqlite3.connect(db)
-    assert con.execute("SELECT title FROM threads WHERE id=?", (tid,)).fetchone()[0] == first_title
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        row = con.execute("SELECT title FROM threads WHERE id=?", (tid,)).fetchone()
+        assert row[0] == first_title
 
     # 2. Even after thread/name/set bumped updated_at_ms and idle window passes,
     # content signature prevents redundant re-rename.
     bumped_old_ms = int((time.time() - 600) * 1000)
-    con = sqlite3.connect(db)
-    con.execute("UPDATE threads SET updated_at_ms = ? WHERE id = ?", (bumped_old_ms, tid))
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("UPDATE threads SET updated_at_ms = ? WHERE id = ?", (bumped_old_ms, tid))
+        con.commit()
     assert eng.tick() == (0, 0)
 
     # 3. Manual title edit in session_index.jsonl is respected when no new content
@@ -489,10 +486,9 @@ for raw in sys.stdin:
             }) + "\n"
         )
     newer_idle_ms = int((time.time() - 400) * 1000)
-    con = sqlite3.connect(db)
-    con.execute("UPDATE threads SET updated_at_ms = ? WHERE id = ?", (newer_idle_ms, tid))
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("UPDATE threads SET updated_at_ms = ? WHERE id = ?", (newer_idle_ms, tid))
+        con.commit()
 
     renamed2, _ = eng.tick()
     assert renamed2 == 1
@@ -500,3 +496,198 @@ for raw in sys.stdin:
     assert refreshed != "My manual Codex title"
     assert "postgres" in refreshed.lower() or "billing" in refreshed.lower()
     assert codex._indexed_titles(idx)[tid] == refreshed
+
+
+def test_preview_all_assessment_gates_is_read_only(tmp_path):
+    from rename import util
+
+    now = 10_000_000
+    sessions = [
+        Session("fake", name, name, now - 600)
+        for name in ("blocked", "seen", "thin", "artifact", "unchanged", "missing",
+                     "same", "candidate", "error")
+    ]
+    sessions[0].rename_block_reason = "busy"
+    sessions.extend([
+        Session("fake", "old", "old", now - 800),
+        Session("fake", "ancient", "ancient", 1),
+        Session("fake", "active", None, now),
+    ])
+    messages = {s.id: TRANSCRIPT["s1"] for s in sessions if s.id != "error"}
+    messages["thin"] = [Message("user", "ok")]
+    messages["artifact"] = [Message("user", "You name coding-assistant sessions")]
+    adapter = FakeAdapter(sessions, messages)
+    namer = FakeNamer()
+    namer.generate = lambda msgs, old_title, **kw: {
+        "same": "Same", "missing": None,
+    }.get(old_title, "new")
+    eng = _engine(tmp_path, adapter, namer)
+    broken = FakeAdapter([], {})
+    broken.name = "broken"
+    broken.discover = lambda _: 1 / 0
+    eng.adapters.insert(0, broken)
+    eng.state.set_baseline(now - 700)
+    eng.state.update("fake", "seen", seen_active=now - 600)
+    eng.state.update("fake", "unchanged", content_sig=util.signature(TRANSCRIPT["s1"]))
+    plans, alive, healthy = eng.plan(now)
+    assert healthy == {"fake"} and ("fake", "error") in alive
+    reasons = {p.session.id: p.reason for _, p in plans}
+    assert "ancient" not in reasons and "error" not in reasons
+    for key, prefix in {
+        "old": "pre-existing", "active": "active", "blocked": "busy",
+        "seen": "no activity", "artifact": "namer/CLI", "thin": "no substantive",
+        "unchanged": "unchanged", "missing": "namer returned", "same": "already",
+        "candidate": "idle",
+    }.items():
+        assert reasons[key].startswith(prefix)
+    assert ("fake", "ancient") in eng.plan(now, include_historical=True)[1]
+    assert not adapter.writes and not eng.state.path.exists()
+
+
+def test_pass_isolates_read_name_write_failures(tmp_path, capsys):
+    names = ["read", "name", "write", "empty", "same", "success", "blocked"]
+    sessions = [Session("fake", name, name, 10_000 - i) for i, name in enumerate(names)]
+    sessions[-1].rename_block_reason = "busy"
+    adapter = FakeAdapter(sessions, {k: TRANSCRIPT["s1"] for k in names[1:]})
+    eng = _engine(tmp_path, adapter, FakeNamer())
+
+    def generate(msgs, old_title, **kw):
+        if old_title == "name":
+            raise TimeoutError()
+        return {"empty": "", "same": "Same"}.get(old_title, "Title")
+
+    def write(session, title):
+        if session.id == "write":
+            raise PermissionError()
+        adapter.writes.append((session.id, title))
+
+    eng.namer.generate = generate
+    adapter.set_title = write
+    assert eng.tick(include_historical=True, progress=True) == (1, 5)
+    assert adapter.writes == [("success", "Title")] and eng.last_pass_failed
+    saved = StateStore(eng.state.path)
+    for name in names[:4]:
+        assert saved.get("fake", name) is None
+    assert saved.renamed_count("fake") == 1
+    assert saved.get("fake", "same")["content_sig"]
+    assert "seen_active" not in saved.get("fake", "blocked")
+    assert "rename write failed" in capsys.readouterr().err
+
+
+def test_targeted_pass_reaches_beyond_lookback_and_reports_missing(tmp_path):
+    adapter = FakeAdapter([Session("fake", "s1", None, 1)], TRANSCRIPT)
+    eng = _historical_engine(tmp_path, adapter, FakeNamer())
+    assert eng.tick(session_filter={"s1", "gone"}) == (1, 1)
+    assert eng.state.baseline() is None and eng.last_pass_failed
+    assert eng.tick(session_filter={"s1"}) == (0, 0)
+    assert not eng.last_pass_failed
+    with pytest.raises(ValueError):
+        eng.tick(limit=-1)
+
+
+def test_dry_run_never_seeds_baseline_or_marks_seen(tmp_path, monkeypatch, capsys):
+    from rename import util
+
+    monkeypatch.setattr(util, "now", lambda: 1000)
+    adapter = FakeAdapter([Session("fake", "s1", "old", 100)], TRANSCRIPT)
+    eng = _historical_engine(tmp_path, adapter, FakeNamer())
+    eng.cfg.dry_run = True
+    assert eng.tick() == (0, 0)
+    assert eng.tick(include_historical=True) == (0, 1)
+    assert "[dry-run]" in capsys.readouterr().out
+    assert eng.state.baseline() is None and eng.state.get("fake", "s1") is None
+    assert not eng.state.path.exists() and adapter.writes == []
+
+
+def test_watch_continues_after_failure_without_sleeping_on_stop(tmp_path, monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    eng = _engine(tmp_path, FakeAdapter([], {}), FakeNamer())
+    eng.tick = Mock(side_effect=[PermissionError("state denied"), (1, 2)])
+    sleep = Mock()
+    monkeypatch.setattr(time, "sleep", sleep)
+    eng.run_forever(stop=lambda: eng.tick.call_count == 2)
+    sleep.assert_called_once_with(eng.cfg.poll_seconds)
+    captured = capsys.readouterr()
+    assert "state denied" in captured.err and "1 more queued" in captured.out
+
+
+def test_failed_state_save_retries_bookkeeping_without_reapplying(tmp_path, monkeypatch):
+    from rename import util
+
+    adapter = FakeAdapter([_idle_session()], TRANSCRIPT)
+    eng = _engine(tmp_path, adapter, FakeNamer())
+    eng.state.save()
+    initial = eng.state.path.read_bytes()
+    with monkeypatch.context() as mp:
+        def fail(*args):
+            raise PermissionError()
+
+        mp.setattr(util.os, "replace", fail)
+        with pytest.raises(PermissionError):
+            eng.tick()
+    assert eng.state.path.read_bytes() == initial and not list(tmp_path.glob("*.tmp"))
+    assert eng.tick() == (0, 0)
+    assert len(adapter.writes) == 1 and StateStore(eng.state.path).renamed_count("fake") == 1
+
+
+def test_preview_uses_stable_start_until_first_apply(tmp_path, monkeypatch):
+    from rename import util
+
+    now = 1000
+    monkeypatch.setattr(util, "now", lambda: now)
+    session = Session("fake", "s1", None, 500)
+    adapter = FakeAdapter([session], TRANSCRIPT)
+    eng = _historical_engine(tmp_path, adapter, FakeNamer())
+    eng.cfg.dry_run = True
+    assert eng.tick() == (0, 0)
+    session.last_active = 1100
+    now = 1500
+    assert eng.tick() == (0, 1)
+    assert eng.state.baseline() is None and not eng.state.path.exists()
+    eng.cfg.dry_run = False
+    assert eng.tick() == (0, 0)
+    assert eng.state.baseline() == 1500 and not adapter.writes
+
+
+def test_target_reassesses_thin_session_but_protects_manual_edits(tmp_path):
+    session = _idle_session()
+    adapter = FakeAdapter([session], TRANSCRIPT)
+    eng = _engine(tmp_path, adapter, FakeNamer())
+    eng.cfg.min_user_messages = 2
+    assert eng.tick() == (0, 0)
+    assert eng.state.get("fake", "s1")["seen_active"] == session.last_active
+    eng.cfg.min_user_messages = 0
+    assert eng.tick(session_filter={"s1"}) == (1, 1)
+    session.title = "Manual"
+    assert eng.tick(session_filter={"s1"}) == (0, 0)
+    assert session.title == "Manual"
+
+
+def test_daemon_observes_new_state_and_refuses_stale_save(tmp_path):
+    adapter = FakeAdapter([_idle_session()], TRANSCRIPT)
+    daemon = _engine(tmp_path, adapter, FakeNamer())
+    daemon.state.save()
+    manual = StateStore(daemon.state.path)
+    manual.update("fake", "s1", seen_active=adapter._sessions[0].last_active)
+    manual.save()
+    with pytest.raises(OSError, match="state changed"):
+        daemon.state.save()
+    assert daemon.tick() == (0, 0)
+    assert daemon.state.get("fake", "s1")["seen_active"] == adapter._sessions[0].last_active
+
+
+def test_targeted_pass_ignores_unrelated_failure_but_reports_target_failure(tmp_path):
+    other = FakeAdapter([], {})
+    other.name = "other"
+    other.discover = lambda _: 1 / 0
+    target = FakeAdapter([_idle_session()], TRANSCRIPT)
+    eng = _engine(tmp_path, target, FakeNamer())
+    eng.adapters.insert(0, other)
+    assert eng.tick(session_filter={"s1"}) == (1, 1)
+    assert not eng.last_pass_failed
+    assert eng.tick(session_filter={"missing"}) == (0, 0)
+    assert eng.last_pass_failed
+    target._sessions[0].rename_block_reason = "offline"
+    assert eng.tick(session_filter={"s1"}) == (0, 0)
+    assert eng.last_pass_failed
