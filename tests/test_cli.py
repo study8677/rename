@@ -178,6 +178,43 @@ def test_search_unicode_prefix_highlight_and_json(capsys, monkeypatch):
     assert data[0]["title"] == "İstanbul API logs"
 
 
+def test_stats_rejects_negative_days_before_discovery(capsys, monkeypatch):
+    def unexpected_access(*args):
+        pytest.fail("stats accessed adapters or session data before validating --days")
+
+    monkeypatch.setattr(cli.config_mod, "load", lambda: Config())
+    monkeypatch.setattr(cli, "get_adapters", unexpected_access)
+    monkeypatch.setattr(cli, "StateStore", unexpected_access)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["stats", "--days", "-1", "--json"])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert "--days" in captured.err
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize(
+    ("flags", "scope", "count"),
+    [([], None, 2), (["--days", "0"], None, 2), (["--days", "1"], 1, 1)],
+)
+def test_stats_days_json(flags, scope, count, capsys, monkeypatch, tmp_path):
+    now = 1_700_000_000
+    sessions = [
+        Session("fake", "s1", "At cutoff", last_active=now - 86400),
+        Session("fake", "s2", "Before cutoff", last_active=now - 86401),
+    ]
+    monkeypatch.setattr(cli.util, "now", lambda: now)
+    monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
+    monkeypatch.setattr(cli.config_mod, "load", lambda: Config())
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: [FakeAdapter(sessions)])
+
+    assert cli.main(["stats", "--json", *flags]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["scope_days"] == scope
+    assert data["total"]["sessions"] == count
+    assert data["tools"][0]["sessions"] == count
+
+
 def test_stats_json(capsys, monkeypatch):
     now = time.time()
     sessions = [
