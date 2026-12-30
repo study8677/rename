@@ -357,6 +357,31 @@ def _stub_list(monkeypatch, plans, now):
     monkeypatch.setattr(cli.util, "now", lambda: now)
 
 
+def test_list_rejects_negative_limit_before_discovery(monkeypatch, capsys):
+    discovered = []
+    monkeypatch.setattr(cli, "get_adapters", lambda cfg: discovered.append(True) or [])
+
+    with pytest.raises(SystemExit) as exit:
+        cli.main(["list", "--limit", "-1"])
+
+    assert exit.value.code == 2
+    assert "--limit" in capsys.readouterr().err
+    assert discovered == []
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["list"], 40),
+        (["list", "--limit", "0"], 0),
+        (["list", "--limit", "3"], 3),
+    ],
+)
+def test_list_limit_preserves_default_zero_and_positive_values(argv, expected):
+    args = cli.build_parser().parse_args(argv)
+    assert args.limit == expected
+
+
 def test_list_json_preview(capsys, monkeypatch):
     now = 1_700_000_000
     plans = [

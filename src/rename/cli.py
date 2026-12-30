@@ -674,7 +674,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pl = sub.add_parser("list", help="preview sessions and the titles rename would set")
     _add_common(pl)
-    pl.add_argument("--limit", type=int, default=40, help="max rows per tool")
+    pl.add_argument("--limit", type=_nonnegative_int, default=40, help="max rows per tool")
     pl.add_argument("--json", action="store_true", help="output JSON instead of a table")
     pl.set_defaults(func=cmd_list, dry_run=True)
 
