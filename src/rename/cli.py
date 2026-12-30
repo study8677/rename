@@ -709,7 +709,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=config_mod.ALL_TOOLS,
         help="limit to specific tool(s); repeatable",
     )
-    pstat.add_argument("--days", type=int, default=0, help="limit to last N days (0 = all)")
+    pstat.add_argument(
+        "--days", type=_nonnegative_int, default=0, help="limit to last N days (0 = all)"
+    )
     pstat.add_argument("--json", action="store_true", help="output JSON instead of a table")
     pstat.add_argument("-v", "--verbose", action="store_true", help="verbose logging")
     pstat.set_defaults(func=cmd_stats)
