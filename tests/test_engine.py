@@ -726,3 +726,21 @@ def test_namer_miss_fails_one_shot_but_remains_retryable(tmp_path):
     eng.namer = FakeNamer()
     assert eng.tick() == (1, 1)
     assert not eng.last_pass_failed
+
+
+@pytest.mark.parametrize("same_tool", [True, False])
+def test_ambiguous_target_never_renames_multiple_conversations(tmp_path, same_tool):
+    first = FakeAdapter([_idle_session()], TRANSCRIPT)
+    other = FakeAdapter([_idle_session()], TRANSCRIPT)
+    eng = _engine(tmp_path, first, FakeNamer())
+    if same_tool:
+        first._sessions.extend(other._sessions)
+        plans, _, _ = eng.plan(limit=1)
+        assert len(plans) == 1 and plans[0][1].reason == "ambiguous session ID"
+        assert eng.tick() == (0, 0) and eng.last_pass_failed
+    else:
+        other.name = "other"
+        eng.adapters.append(other)
+    assert eng.tick(session_filter={"s1"}) == (0, 0)
+    assert eng.last_pass_failed and not first.writes and not other.writes
+    assert StateStore(eng.state.path).tracked_count() == 0

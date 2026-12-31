@@ -21,6 +21,7 @@ with thousands of old sessions, and `rename once --limit N` renames just a batch
 from __future__ import annotations
 
 import time
+from collections import Counter
 from collections.abc import Callable
 
 from . import util
@@ -166,7 +167,12 @@ class Engine:
             reason=f"idle {util.fmt_dur(s.idle_seconds(now_ts))}",
         )
 
-    def plan(self, now_ts: float | None = None, *, include_historical: bool = False):
+    def plan(
+        self, now_ts: float | None = None, *, include_historical: bool = False,
+        limit: int | None = None,
+    ):
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative")
         now_ts = util.now() if now_ts is None else now_ts
         since = 0.0 if include_historical else now_ts - self.cfg.max_age_days * 86400
         plans: list[tuple[Adapter, RenamePlan]] = []
@@ -180,8 +186,15 @@ class Engine:
                 continue
             if not getattr(adapter, "discovery_incomplete", False):
                 healthy.add(adapter.name)
+            counts = Counter(s.id for s in sessions)
+            alive.update((adapter.name, sid) for sid in counts)
+            if limit is not None:
+                # Never send transcripts for hidden preview rows to the namer.
+                sessions = sorted(sessions, key=lambda s: s.last_active, reverse=True)[:limit]
             for s in sessions:
-                alive.add((adapter.name, s.id))
+                if counts[s.id] > 1:
+                    plans.append((adapter, RenamePlan(s, "skip", reason="ambiguous session ID")))
+                    continue
                 try:
                     plans.append(
                         (
@@ -246,6 +259,8 @@ class Engine:
         candidates: list[tuple[Adapter, Session, str, list]] = []
         alive: set[tuple[str, str]] = set()
         healthy: set[str] = set()
+        discovered: list[tuple[Adapter, list[Session]]] = []
+        targets: Counter[str] = Counter()
         for adapter in self.adapters:
             try:
                 sessions = adapter.discover(since)
@@ -262,10 +277,21 @@ class Engine:
                     healthy.add(adapter.name)
             elif session_filter is None and not getattr(adapter, "discovery_offline", False):
                 self.last_pass_failed = True
+            if session_filter is not None:
+                sessions = [s for s in sessions if s.id in session_filter]
+                targets.update(s.id for s in sessions)
+            discovered.append((adapter, sessions))
+
+        # Automatic state is keyed by (tool, id). A manual --session ID must
+        # also identify exactly one conversation across the selected tools.
+        for adapter, sessions in discovered:
+            counts = targets if session_filter is not None else Counter(s.id for s in sessions)
             for s in sessions:
-                if session_filter is not None and s.id not in session_filter:
-                    continue
                 alive.add((adapter.name, s.id))
+                if counts[s.id] > 1:
+                    self.last_pass_failed = True
+                    util.log(f"{adapter.name}: ambiguous session ID {s.short_id}", level="warn")
+                    continue
                 if preview_start is not None and s.last_active < preview_start:
                     continue
                 try:

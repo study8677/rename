@@ -315,7 +315,7 @@ def test_stats_successful_empty_history_is_not_an_error(capsys, monkeypatch):
 
 def _stub_list(monkeypatch, plans, now):
     adapter = FakeAdapter([])
-    engine = SimpleNamespace(plan=lambda: ([(adapter, p) for p in plans], set(), {"fake"}))
+    engine = SimpleNamespace(plan=lambda **kw: ([(adapter, p) for p in plans], set(), {"fake"}))
     monkeypatch.setattr(cli.config_mod, "load", lambda **kw: Config())
     monkeypatch.setattr(cli, "_build", lambda cfg: ([adapter], None, None, engine))
     monkeypatch.setattr(cli.util, "now", lambda: now)
@@ -908,3 +908,31 @@ def test_redirected_legacy_encoding_does_not_break_json_or_state(isolated_home, 
         assert cli.main(["list", "--json", "--namer", "heuristic"]) == 0
         stream.flush()
         assert json.loads(data.getvalue())[0]["title"] == "修复导出功能"
+
+
+@pytest.mark.parametrize("json_mode", [True, False])
+@pytest.mark.parametrize("limit", [0, 1])
+def test_list_limits_naming_work_before_it_calls_the_provider(
+    monkeypatch, capsys, json_mode, limit,
+):
+    now = time.time()
+    sessions = [Session("fake", sid, sid, now - age) for sid, age in (
+        ("older", 900), ("recent", 400), ("oldest", 1000),
+    )]
+    calls = []
+
+    def generate(messages, old_title, **kwargs):
+        calls.append(old_title)
+        return "New"
+
+    adapter = FakeAdapter(sessions, {s.id: [Message("user", "build export")] for s in sessions})
+    monkeypatch.setattr(cli, "get_adapters", lambda _: [adapter])
+    monkeypatch.setattr(cli, "get_namer", lambda _: SimpleNamespace(name="fake", generate=generate))
+    flags = ["--json"] if json_mode else []
+    assert cli.main(["list", "--limit", str(limit), *flags]) == 0
+    assert calls == ["recent"][:limit]
+    out = capsys.readouterr().out
+    if json_mode:
+        assert [item["id"] for item in json.loads(out)] == calls
+    else:
+        assert f"and {len(sessions) - limit} more" in out

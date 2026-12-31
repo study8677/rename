@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from contextlib import nullcontext, redirect_stdout
 
 from . import __version__, service, util
@@ -203,8 +204,8 @@ def cmd_list(args) -> int:
         return _no_adapters(cfg, args)
 
     with _discovery_diagnostics(args):
-        plans, _, healthy = engine.plan()
-    if not plans and not healthy and not any(
+        plans, alive, healthy = engine.plan(limit=args.limit)
+    if not alive and not healthy and not any(
         getattr(adapter, "discovery_offline", False) for adapter in adapters
     ):
         util.log("list failed for all tools", level="error")
@@ -226,17 +227,19 @@ def cmd_list(args) -> int:
         ]
         print(json.dumps(out, indent=2))
         return 0
+    counts = Counter(tool for tool, _sid in alive)
     by_tool: dict[str, list] = {}
     for adapter, plan in plans:
-        by_tool.setdefault(adapter.label, []).append(plan)
+        by_tool.setdefault(adapter.name, []).append(plan)
 
     now = util.now()
     would_rename = 0
     print()
-    for label, group in by_tool.items():
-        group.sort(key=lambda p: p.session.last_active, reverse=True)
-        print(bold(label))
-        for plan in group[: args.limit]:
+    for adapter in adapters:
+        if not counts[adapter.name]:
+            continue
+        print(bold(adapter.label))
+        for plan in by_tool.get(adapter.name, []):
             s = plan.session
             idle = util.fmt_dur(s.idle_seconds(now))
             cur = trunc(s.title or "—", 36)
@@ -248,8 +251,8 @@ def cmd_list(args) -> int:
             else:
                 right = dim("· " + plan.reason)
             print(f"  {idle:>6}  {cur:<36}  {right}")
-        if len(group) > args.limit:
-            print(dim(f"  … and {len(group) - args.limit} more"))
+        if counts[adapter.name] > args.limit:
+            print(dim(f"  … and {counts[adapter.name] - args.limit} more"))
         print()
 
     print(
