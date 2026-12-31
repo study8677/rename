@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable
 
 from . import util
+from .adapters import is_available
 from .adapters.base import Adapter
 from .config import Config
 from .models import RenamePlan, Session
@@ -255,7 +256,10 @@ class Engine:
                 util.log(f"{adapter.name}: discover failed: {exc}", level="warn")
                 continue
             if not getattr(adapter, "discovery_incomplete", False):
-                healthy.add(adapter.name)
+                # A daemon may outlive a mounted store. Its disappearance
+                # does not mean every previously tracked session was deleted.
+                if sessions or is_available(adapter):
+                    healthy.add(adapter.name)
             elif session_filter is None and not getattr(adapter, "discovery_offline", False):
                 self.last_pass_failed = True
             for s in sessions:
@@ -314,6 +318,8 @@ class Engine:
                 util.log(f"{adapter.name}: naming {s.short_id} failed: {exc}", level="warn")
                 continue
             if not title:
+                self.last_pass_failed = True
+                util.log(f"{adapter.name}: no title returned for {s.short_id}", level="warn")
                 continue  # transient namer miss — retry next pass
             if s.title and title.casefold() == s.title.casefold():
                 if not self.cfg.dry_run:
@@ -344,7 +350,7 @@ class Engine:
         if not self.cfg.dry_run:
             # A targeted pass only tracks the selected sessions in alive.
             if session_filter is None:
-                self.state.prune(alive, healthy)
+                self.state.prune(alive, healthy, since=since)
             self.state.save()
         return renamed, total
 

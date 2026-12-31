@@ -691,3 +691,38 @@ def test_targeted_pass_ignores_unrelated_failure_but_reports_target_failure(tmp_
     target._sessions[0].rename_block_reason = "offline"
     assert eng.tick(session_filter={"s1"}) == (0, 0)
     assert eng.last_pass_failed
+
+
+def test_lookback_cannot_forget_manual_title(tmp_path):
+    session = _idle_session()
+    session.last_active -= 60 * 86400
+    adapter = FakeAdapter([session], TRANSCRIPT)
+    eng = _engine(tmp_path, adapter, FakeNamer())
+    assert eng.tick(include_historical=True) == (1, 1)
+    session.title = "My title"
+    assert eng.tick() == (0, 0)  # this scan does not cover the session
+    assert eng.tick(include_historical=True) == (0, 0)
+    assert session.title == "My title"
+
+
+def test_disappearing_store_does_not_erase_history(tmp_path):
+    adapter = FakeAdapter([_idle_session()], TRANSCRIPT)
+    eng = _engine(tmp_path, adapter, FakeNamer())
+    assert eng.tick() == (1, 1)
+    adapter._sessions.clear()
+    adapter.available = lambda: False
+    assert eng.tick() == (0, 0)
+    assert StateStore(eng.state.path).renamed_count("fake") == 1
+    adapter.available = lambda: True
+    assert eng.tick() == (0, 0)
+    assert StateStore(eng.state.path).renamed_count("fake") == 0
+
+
+def test_namer_miss_fails_one_shot_but_remains_retryable(tmp_path):
+    adapter = FakeAdapter([_idle_session()], TRANSCRIPT)
+    eng = _engine(tmp_path, adapter, FakeNamer(None))
+    assert eng.tick() == (0, 1)
+    assert eng.last_pass_failed and eng.state.get("fake", "s1") is None
+    eng.namer = FakeNamer()
+    assert eng.tick() == (1, 1)
+    assert not eng.last_pass_failed

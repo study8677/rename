@@ -316,7 +316,7 @@ def test_stats_successful_empty_history_is_not_an_error(capsys, monkeypatch):
 def _stub_list(monkeypatch, plans, now):
     adapter = FakeAdapter([])
     engine = SimpleNamespace(plan=lambda: ([(adapter, p) for p in plans], set(), {"fake"}))
-    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+    monkeypatch.setattr(cli.config_mod, "load", lambda **kw: Config())
     monkeypatch.setattr(cli, "_build", lambda cfg: ([adapter], None, None, engine))
     monkeypatch.setattr(cli.util, "now", lambda: now)
 
@@ -587,7 +587,7 @@ def test_search_terminal_output_highlights_49_and_50_char_matches(capsys, monkey
 @pytest.mark.parametrize("command", [["list"], ["search", "deploy"], ["stats"]])
 @pytest.mark.parametrize("verbose", [False, True])
 def test_no_adapters_json_diagnostic(capsys, monkeypatch, tmp_path, command, verbose):
-    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(namer="heuristic"))
+    monkeypatch.setattr(cli.config_mod, "load", lambda **kw: Config(namer="heuristic"))
     monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
 
     def unavailable(cfg):
@@ -611,7 +611,7 @@ def test_no_adapters_json_diagnostic(capsys, monkeypatch, tmp_path, command, ver
 
 @pytest.mark.parametrize("command", [["list"], ["search", "deploy"], ["stats"]])
 def test_no_adapters_text_diagnostic(capsys, monkeypatch, tmp_path, command):
-    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(namer="heuristic"))
+    monkeypatch.setattr(cli.config_mod, "load", lambda **kw: Config(namer="heuristic"))
     monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
     monkeypatch.setattr(cli, "get_adapters", lambda cfg: [])
     assert cli.main([*command, "--tool", "aider"]) == 1
@@ -639,6 +639,7 @@ def test_empty_success_json_search_and_stats(capsys, monkeypatch, tmp_path):
 @pytest.mark.parametrize("argv", [
     ["run", "--interval", "0"], ["run", "--interval", "-2"], ["once", "--idle", "-1"],
     ["list", "--max-age-days", "-1"], ["list", "--limit", "-1"],
+    ["list", "--json", "--limit", "-1"], ["list", "--limit", "2147483648"],
     ["once", "--session", "  "], ["search", ""], ["stats", "--days", "-1"],
     ["stats", "--days", "invalid"], ["search", "q", "--days", "99999999999999999999"],
 ])
@@ -859,3 +860,34 @@ def test_once_offline_desktop_preserves_state_and_reports_storage_failure(
     assert cli.main(args) == 1
     assert cli.main([*args, "--session", "chat"]) == 0
     assert cli.main([*args, "--session", "missing"]) == 1
+
+
+@pytest.mark.parametrize("command", [
+    ["once", "--historical", "--all"], ["run", "--dry-run"], ["list", "--json"], ["install"],
+])
+def test_broken_config_cannot_enable_writes_or_auto_naming(command, monkeypatch, capsys):
+    path = cli.util.config_path()
+    path.parent.mkdir(parents=True)
+    payload = b'dry_run = true\nnamer = "heuristic"\ntools = ['
+    path.write_bytes(payload)
+    monkeypatch.setattr(cli, "_build", lambda _: pytest.fail("unsafe fallback to defaults"))
+    monkeypatch.setattr(cli.service, "install", lambda: pytest.fail("unsafe service install"))
+    assert cli.main(command) == 1
+    assert "config" in capsys.readouterr().err
+    assert path.read_bytes() == payload and not cli.util.state_path().exists()
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"broken":', b"[]", b"\xff", b'{"a":NaN}', b'{"a":1e999}', b'{"a":"\\ud800"}',
+])
+def test_invalid_state_stops_pass_before_any_rename(isolated_home, payload, capsys):
+    chat = isolated_home / ".claude/projects/project/chat.jsonl"
+    chat.parent.mkdir(parents=True)
+    original = b'{"type":"last-prompt","lastPrompt":"Fix report export"}'
+    chat.write_bytes(original)
+    state = cli.util.state_path()
+    state.parent.mkdir(parents=True)
+    state.write_bytes(payload)
+    assert cli.main(["once", "--session", "chat", "--namer", "heuristic"]) == 1
+    assert "state" in capsys.readouterr().err
+    assert chat.read_bytes() == original and state.read_bytes() == payload

@@ -110,8 +110,8 @@ class Config:
         return opts if isinstance(opts, dict) else {}
 
 
-def load(path: Path | None = None, *, preview: bool = False) -> Config:
-    """Load config from disk, falling back to defaults for anything missing."""
+def load(path: Path | None = None, *, preview: bool = False, strict: bool = False) -> Config:
+    """Use defaults for missing settings. Naming requires a readable config."""
     path = path or util.config_path()
     raw: dict[str, Any] = {}
     try:
@@ -121,6 +121,9 @@ def load(path: Path | None = None, *, preview: bool = False) -> Config:
             # Match what ensure_default would install, without writing it.
             raw = tomllib.loads(DEFAULT_TOML)
     except (ValueError, OSError, RecursionError) as exc:
+        if strict:
+            # Defaults could silently re-enable writes or an external namer.
+            raise OSError(f"could not read config at {path}: {exc}") from exc
         util.log(f"could not read config at {path}: {exc}", level="warn")
 
     cfg = Config(raw=raw)

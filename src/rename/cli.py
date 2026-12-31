@@ -13,7 +13,7 @@ from . import config as config_mod
 from .adapters import all_adapters, get_adapters, is_available
 from .engine import Engine
 from .namers import NAMER_NAMES, get_namer
-from .state import StateStore
+from .state import InvalidStateError, StateStore
 
 
 # --------------------------------------------------------------------------- #
@@ -146,7 +146,7 @@ def _no_adapters(cfg: config_mod.Config, args) -> int:
 def cmd_run(args) -> int:
     if not args.dry_run:
         config_mod.ensure_default()
-    cfg = _apply_overrides(config_mod.load(preview=args.dry_run), args)
+    cfg = _apply_overrides(config_mod.load(preview=args.dry_run, strict=True), args)
     util.set_verbose(args.verbose)
     if getattr(args, "limit", None) is not None:
         cfg.batch_size = args.limit  # also caps the daemon's per-pass work
@@ -195,7 +195,7 @@ def cmd_run(args) -> int:
 
 
 def cmd_list(args) -> int:
-    cfg = _apply_overrides(config_mod.load(), args)
+    cfg = _apply_overrides(config_mod.load(preview=True, strict=True), args)
     util.set_verbose(args.verbose)
     with _discovery_diagnostics(args):
         adapters, namer, state, engine = _build(cfg)
@@ -334,7 +334,7 @@ def cmd_config(args) -> int:
 
 
 def cmd_install(args) -> int:
-    config_mod.ensure_default()
+    config_mod.load(config_mod.ensure_default(), strict=True)
     return service.install()
 
 
@@ -691,7 +691,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pl = sub.add_parser("list", help="preview sessions and the titles rename would set")
     _add_common(pl)
-    pl.add_argument("--limit", type=int, default=40, help="max rows per tool")
+    pl.add_argument("--limit", type=_nonnegative_int, default=40, help="max rows per tool")
     pl.add_argument("--json", action="store_true", help="output JSON instead of a table")
     pl.set_defaults(func=cmd_list, dry_run=True)
 
@@ -774,8 +774,6 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(args, "cmd", None):
         parser.print_help()
         return 0
-    if args.cmd == "list" and not args.json and args.limit < 0:
-        parser.error("--limit must be 0 or greater")
     if args.cmd == "run" and not args.once and (args.historical or args.all):
         flags = " ".join(
             flag for flag, enabled in (("--historical", args.historical), ("--all", args.all))
@@ -791,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
     util.set_verbose(args.verbose)
     try:
         return args.func(args) or 0
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, InvalidStateError) as exc:
         util.log(f"{args.cmd} failed: {exc}", level="error")
         return 1
     except KeyboardInterrupt:

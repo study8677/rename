@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -18,11 +19,36 @@ from . import util
 _META_KEY = "_meta"
 
 
+class InvalidStateError(ValueError):
+    """State is readable for diagnostics but cannot safely be updated."""
+
+
+@contextmanager
+def _save_lock(path: Path):
+    # Lock a stable sibling because publishing the state replaces its inode.
+    # Closing releases the lock even on a crash. Never unlink the lock file.
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path.with_name(path.name + ".lock"), flags, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 class StateStore:
     def __init__(self, path: Path | None = None):
         self.path = path or util.state_path()
         self._data: dict[str, Any] = {}
         self._loaded = False
+        self._invalid = False
         self._version: tuple[int, int, int] | None = None
 
     def _disk_version(self) -> tuple[int, int, int] | None:
@@ -33,17 +59,22 @@ class StateStore:
         return info.st_ino, info.st_size, info.st_mtime_ns
 
     def load(self) -> None:
+        self._invalid = False
         try:
             with self.path.open("r", encoding="utf-8") as source:
                 info = os.fstat(source.fileno())
                 self._version = info.st_ino, info.st_size, info.st_mtime_ns
                 self._data = util.json_object(source.read())
+                # json.loads also accepts non-finite floats and lone surrogates.
+                # Check round-tripping before a pass can change any titles.
+                self._serialize()
         except FileNotFoundError:
             self._version = None
             self._data = {}
         except (ValueError, RecursionError) as exc:
             util.log(f"invalid state at {self.path}: {exc}", level="warn")
             self._data = {}
+            self._invalid = True
         except OSError as exc:
             # Never overwrite an unreadable store with a fresh, empty one.
             util.log(f"could not read state at {self.path}: {exc}", level="warn")
@@ -62,6 +93,8 @@ class StateStore:
         self._ensure()
         if not self._loaded or self.path.is_symlink():
             raise OSError(f"cannot safely update state at {self.path}")
+        if self._invalid:
+            raise InvalidStateError(f"cannot update invalid state JSON at {self.path}")
 
     def tracked_count(self) -> int:
         self._ensure()
@@ -103,7 +136,9 @@ class StateStore:
             entry = bucket[sid] = {}
         entry.update(fields)
 
-    def prune(self, alive: set[tuple[str, str]], healthy: set[str]) -> None:
+    def prune(
+        self, alive: set[tuple[str, str]], healthy: set[str], *, since: float = 0,
+    ) -> None:
         """Drop bookkeeping for sessions no longer discoverable.
 
         Only prunes tools whose adapter discovered successfully this pass
@@ -121,9 +156,15 @@ class StateStore:
             bucket = self._data[tool]
             if not isinstance(bucket, dict):
                 continue
-            for sid in list(bucket.keys()):
-                if (tool, sid) not in alive:
-                    del bucket[sid]
+            for sid, entry in list(bucket.items()):
+                if (tool, sid) in alive:
+                    continue
+                # An age-filtered scan cannot establish that an older session
+                # was deleted. Keep its signature for the next historical pass.
+                seen = entry.get("seen_active") if isinstance(entry, dict) else None
+                if isinstance(seen, (int, float)) and seen < since:
+                    continue
+                del bucket[sid]
             if not bucket:
                 del self._data[tool]
 
@@ -166,11 +207,15 @@ class StateStore:
         self.set_baseline(ts)
         return ts
 
+    def _serialize(self) -> bytes:
+        return json.dumps(self._data, ensure_ascii=False, indent=2, allow_nan=False).encode()
+
     def save(self) -> None:
         self._require_writable_store()
-        if self._disk_version() != self._version:
-            raise OSError(f"state changed during pass: {self.path}")
+        data = self._serialize()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = json.dumps(self._data, ensure_ascii=False, indent=2, allow_nan=False)
-        util.atomic_write(self.path, data.encode("utf-8"))
-        self._version = self._disk_version()
+        with _save_lock(self.path):
+            if self._disk_version() != self._version:
+                raise OSError(f"state changed during pass: {self.path}")
+            util.atomic_write(self.path, data, private=True)
+            self._version = self._disk_version()

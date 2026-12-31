@@ -537,3 +537,28 @@ def test_special_file_substitution_before_replace(tmp_path, monkeypatch):
         util.atomic_write(path, b"new", expected=b"old")
     replace.assert_not_called()
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_concurrent_state_publishers_cannot_both_commit(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    first, second = StateStore(path), StateStore(path)
+    first.update("tool", "one", title="first")
+    second.update("tool", "two", title="second")
+    publish = util.atomic_write
+
+    def interleave(*args, **kwargs):
+        # Both stores initially saw an absent file. Start a second save
+        # after the first writer checked the version but before publication.
+        monkeypatch.setattr(util, "atomic_write", publish)
+        with pytest.raises(OSError):
+            second.save()
+        publish(*args, **kwargs)
+
+    monkeypatch.setattr(util, "atomic_write", interleave)
+    first.save()
+    with pytest.raises(OSError, match="state changed"):
+        second.save()
+    second.prepare_pass()
+    second.update("tool", "two", title="second")
+    second.save()
+    assert StateStore(path).tracked_count() == 2
