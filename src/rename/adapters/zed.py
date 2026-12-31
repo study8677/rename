@@ -61,7 +61,7 @@ class ZedAdapter(Adapter):
                 continue
             last_active = info.st_mtime
             try:
-                data = util.json_object(path.read_text("utf-8"))
+                data = util.json_object(util.read_regular(path).decode("utf-8"), unique_keys=True)
             except (OSError, ValueError, RecursionError) as exc:
                 self.discovery_warning(exc)
                 continue
@@ -80,7 +80,7 @@ class ZedAdapter(Adapter):
                     title=title if isinstance(title, str) and title.strip() else None,
                     last_active=last_active,
                     cwd=cwd if isinstance(cwd, str) else None,
-                    meta={"file": str(path)},
+                    meta={"file": str(path), "version": info},
                 )
             )
         return out
@@ -88,9 +88,7 @@ class ZedAdapter(Adapter):
     def read_transcript(self, session: Session) -> list[Message]:
         path = Path(session.meta.get("file") or "")
         try:
-            if path.is_symlink() or not path.is_file():
-                return []
-            data = util.json_object(path.read_text("utf-8"))
+            data = util.json_object(util.read_regular(path).decode("utf-8"), unique_keys=True)
         except (OSError, ValueError, RecursionError):
             return []
         msgs: list[Message] = []
@@ -109,4 +107,6 @@ class ZedAdapter(Adapter):
 
     def set_title(self, session: Session, title: str) -> None:
         path = Path(session.meta["file"])
-        util.update_json_title(path, title, prefer_summary=True)
+        util.update_json_title(
+            path, title, prefer_summary=True, version=session.meta.get("version"),
+        )

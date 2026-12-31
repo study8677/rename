@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .models import Message
@@ -74,16 +75,35 @@ def _regular_info(path: Path) -> os.stat_result:
     return info
 
 
-def read_regular(path: Path) -> bytes:
-    """Read a regular file without following a substituted link or blocking on a FIFO."""
+@contextmanager
+def open_regular(path: Path, *, append: bool = False):
+    """Open an existing file without following a substituted link or blocking on a FIFO."""
     _regular_info(path)
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
+    flags |= getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as source:
+    with os.fdopen(os.open(path, flags), "a+b" if append else "rb") as source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, _regular_info(path)):
             raise OSError(f"file changed while opening: {path}")
+        if append and info.st_nlink > 1:
+            raise OSError(f"refusing to append to a hard link: {path}")
+        yield source
+
+
+def read_regular(path: Path) -> bytes:
+    with open_regular(path) as source:
         return source.read()
+
+
+def check_unchanged(before: os.stat_result | None, now: os.stat_result) -> None:
+    """Compare with discovery, which can precede a slow naming call by minutes."""
+    if before is not None and (
+        not os.path.samestat(before, now)
+        or before.st_size != now.st_size
+        or before.st_mtime_ns != now.st_mtime_ns
+    ):
+        raise RuntimeError("session changed during rename")
 
 
 def _publish_new(tmp: str, path: Path, data: bytes) -> None:
@@ -118,18 +138,18 @@ def _publish_new(tmp: str, path: Path, data: bytes) -> None:
 def atomic_write(
     path: Path, data: bytes, *, expected: bytes | None = None,
     private: bool = False, create_only: bool = False,
-) -> None:
+) -> bool:
     """Publish a complete sibling file. Never replace a link or special file.
 
     expected guards read-modify-write callers against edits during preparation.
-    create_only prefers a hard link and falls back to exclusive creation.
+    create_only returns False if another file already exists.
     """
     try:
         info = _regular_info(path)
     except FileNotFoundError:
         info = None
     if info is not None and create_only:
-        return
+        return False
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as output:
@@ -143,6 +163,7 @@ def atomic_write(
                 _publish_new(tmp, path, data)
             except FileExistsError:
                 _regular_info(path)
+                return False
         else:
             try:
                 _regular_info(path)
@@ -150,6 +171,7 @@ def atomic_write(
                 if expected is not None:
                     raise
             os.replace(tmp, path)
+        return True
     finally:
         try:
             Path(tmp).unlink(missing_ok=True)
@@ -159,17 +181,27 @@ def atomic_write(
             Path(tmp).unlink(missing_ok=True)
 
 
-def json_object(raw: str | bytes) -> dict:
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON keys")
+    return obj
+
+
+def json_object(raw: str | bytes, *, unique_keys: bool = False) -> dict:
     """Decode a JSON object, rejecting malformed records and other JSON types."""
-    data = json.loads(raw)
+    data = json.loads(raw, object_pairs_hook=_unique_keys if unique_keys else None)
     if not isinstance(data, dict):
         raise ValueError("expected JSON object")
     return data
 
 
-def update_json_title(path: Path, title: str, *, prefer_summary: bool = False) -> None:
+def update_json_title(
+    path: Path, title: str, *, prefer_summary: bool = False, version: os.stat_result | None = None,
+) -> None:
     original = read_regular(path)
-    data = json_object(original.decode("utf-8"))
+    data = json_object(original.decode("utf-8"), unique_keys=True)
+    check_unchanged(version, _regular_info(path))
     key = "summary" if prefer_summary and "summary" in data else "title"
     data[key] = title
     updated = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")

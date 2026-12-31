@@ -61,10 +61,10 @@ class StateStore:
     def load(self) -> None:
         self._invalid = False
         try:
-            with self.path.open("r", encoding="utf-8") as source:
+            with util.open_regular(self.path) as source:
                 info = os.fstat(source.fileno())
                 self._version = info.st_ino, info.st_size, info.st_mtime_ns
-                self._data = util.json_object(source.read())
+                self._data = util.json_object(source.read().decode("utf-8"), unique_keys=True)
                 # json.loads also accepts non-finite floats and lone surrogates.
                 # Check round-tripping before a pass can change any titles.
                 self._serialize()

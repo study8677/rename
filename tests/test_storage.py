@@ -101,7 +101,7 @@ def test_unreadable_state_cannot_be_replaced(tmp_path, monkeypatch):
     file.write_text('{"previous":{}}')
     store = StateStore(file)
     with monkeypatch.context() as mp:
-        mp.setattr(Path, "open", Mock(side_effect=PermissionError()))
+        mp.setattr(os, "open", Mock(side_effect=PermissionError()))
         assert store.get("a", "b") is None
         assert config.load(file) == config.Config()
         with pytest.raises(OSError):
@@ -392,7 +392,7 @@ def test_state_version_tracks_the_opened_file(tmp_path, monkeypatch, delete):
     store.load()
     replacement = tmp_path / "new"
     replacement.write_text('{"tool":{"new":{"title":"manual"}}}')
-    original = Path.open
+    original = os.open
 
     def race(file, *args, **kwargs):
         if delete:
@@ -402,7 +402,7 @@ def test_state_version_tracks_the_opened_file(tmp_path, monkeypatch, delete):
         return original(file, *args, **kwargs)
 
     with monkeypatch.context() as mp:
-        mp.setattr(Path, "open", race)
+        mp.setattr(os, "open", race)
         store.load()
     assert store.get("tool", "old") is None
     store.update("tool", "mine", title="latest")
@@ -562,3 +562,83 @@ def test_concurrent_state_publishers_cannot_both_commit(tmp_path, monkeypatch):
     second.update("tool", "two", title="second")
     second.save()
     assert StateStore(path).tracked_count() == 2
+
+
+@pytest.mark.parametrize("tool,relative", [
+    ("continue", ".continue/sessions/chat.json"),
+    ("zed", ".config/Zed/conversations/chat.json"),
+    ("claude-code", ".claude/projects/project/chat.jsonl"),
+    ("aider", ".aider.chat.history.md"),
+])
+def test_file_edits_during_naming_are_not_overwritten(isolated_home, tool, relative):
+    file = isolated_home / relative
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(b'{"title":"old"}\n')
+    adapter = cli.get_adapters(config.Config(tools=(tool,)))[0]
+    [session] = adapter.discover(0)
+    target = file.with_suffix(".md.title") if tool == "aider" else file
+    manual = b'{"type":"ai-title","aiTitle":"Manual","title":"Manual"}\n'
+    target.write_bytes(manual)
+    with pytest.raises(RuntimeError, match="changed"):
+        adapter.set_title(session, "stale")
+    assert target.read_bytes() == manual
+
+
+@pytest.mark.parametrize("name,relative", [
+    ("claude-code", ".claude/projects/project/chat.jsonl"),
+    ("aider", ".aider.chat.history.md"),
+])
+def test_substituted_transcript_is_not_read(isolated_home, make_symlink, name, relative):
+    path = isolated_home / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    [adapter] = cli.get_adapters(config.Config(tools=(name,)))
+    [session] = adapter.discover(0)
+    other = isolated_home / "other"
+    other.write_bytes(b'{"type":"last-prompt","lastPrompt":"different project"}')
+    path.unlink()
+    make_symlink(path, other)
+    assert adapter.read_transcript(session) == []
+
+
+def test_claude_never_appends_to_hardlinked_files(tmp_path):
+    target = tmp_path / "other"
+    target.write_bytes(b"original")
+    path = tmp_path / "chat.jsonl"
+    os.link(target, path)
+    session = Session("claude-code", "id", None, 0, meta={"path": path})
+    with pytest.raises(OSError):
+        claude_code.ClaudeCodeAdapter().set_title(session, "new")
+    assert target.read_bytes() == b"original"
+
+
+def test_duplicate_json_keys_cannot_silently_drop_transcript(tmp_path):
+    path = tmp_path / "s.json"
+    original = b'{"history":[{"message":"important"}],"history":[],"title":"old"}'
+    path.write_bytes(original)
+    with pytest.raises(ValueError, match="duplicate"):
+        util.update_json_title(path, "new")
+    assert path.read_bytes() == original
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX named pipes")
+def test_special_config_and_state_rejected_before_open(tmp_path, monkeypatch):
+    path = tmp_path / "pipe"
+    os.mkfifo(path)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", Mock(side_effect=AssertionError("unsafe open")))
+        mp.setattr(Path, "open", Mock(side_effect=AssertionError("unsafe open")))
+        with pytest.raises(OSError, match="non-regular"):
+            config.load(path, strict=True)
+        with pytest.raises(OSError, match="cannot safely"):
+            StateStore(path).prepare_pass()
+
+
+def test_config_symlink_resolves_only_to_readable_settings(tmp_path, make_symlink):
+    path = tmp_path / "config.toml"
+    target = tmp_path / "dotfile"
+    make_symlink(path, target)
+    with pytest.raises(OSError, match="config"):
+        config.load(path, strict=True, preview=True)
+    target.write_text('namer = "heuristic"')
+    assert config.load(path, strict=True).namer == "heuristic"

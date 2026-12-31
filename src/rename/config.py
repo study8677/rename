@@ -115,12 +115,15 @@ def load(path: Path | None = None, *, preview: bool = False, strict: bool = Fals
     path = path or util.config_path()
     raw: dict[str, Any] = {}
     try:
-        raw = tomllib.loads(path.read_text("utf-8"))
+        # Allow dotfile symlinks, but only read a regular file at their target.
+        raw = tomllib.loads(util.read_regular(path.resolve(strict=True)).decode("utf-8"))
     except FileNotFoundError:
+        if strict and (not preview or path.is_symlink()):
+            raise OSError(f"could not find config at {path}") from None
         if preview:
             # Match what ensure_default would install, without writing it.
             raw = tomllib.loads(DEFAULT_TOML)
-    except (ValueError, OSError, RecursionError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         if strict:
             # Defaults could silently re-enable writes or an external namer.
             raise OSError(f"could not read config at {path}: {exc}") from exc

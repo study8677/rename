@@ -42,7 +42,7 @@ def _content_text(content) -> str:
 def _last_ai_title(path: Path, *, window: int = 1_000_000) -> str | None:
     """Find the most recent ai-title by scanning the tail of the file."""
     try:
-        with path.open("rb") as fh:
+        with util.open_regular(path) as fh:
             size = fh.seek(0, os.SEEK_END)
             start = max(0, size - window - 1)
             fh.seek(start)
@@ -93,7 +93,7 @@ class ClaudeCodeAdapter(Adapter):
                         title=_last_ai_title(f),
                         last_active=mtime,
                         cwd=None,
-                        meta={"path": str(f), "project": proj.name},
+                        meta={"path": str(f), "project": proj.name, "version": info},
                     )
                 )
         return out
@@ -106,8 +106,9 @@ class ClaudeCodeAdapter(Adapter):
         msgs: list[Message] = []
         last_user: str | None = None
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
+            with util.open_regular(path) as fh:
+                for raw in fh:
+                    line = raw.decode("utf-8", errors="replace")
                     is_prompt = '"last-prompt"' in line
                     is_asst = '"assistant"' in line
                     if not (is_prompt or is_asst):
@@ -146,13 +147,8 @@ class ClaudeCodeAdapter(Adapter):
         # One handle in append mode: the write always lands at EOF (O_APPEND)
         # regardless of where we seek to read, so there's no check-then-write
         # gap. A leading newline is added only if the file doesn't end in one.
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise OSError(f"refusing to append to non-regular file: {path}")
-        flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-        flags |= getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(path, flags), "a+b") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise OSError(f"refusing to append to non-regular file: {path}")
+        with util.open_regular(path, append=True) as fh:
+            util.check_unchanged(session.meta.get("version"), os.fstat(fh.fileno()))
             fh.seek(0, 2)
             prefix = b""
             if fh.tell() > 0:

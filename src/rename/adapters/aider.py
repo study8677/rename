@@ -92,22 +92,30 @@ class AiderAdapter(Adapter):
         return bool(_discover_chats())
 
     def discover(self, since: float) -> list[Session]:
+        self.discovery_incomplete = False
         out: list[Session] = []
         for chat in _discover_chats():
             try:
-                last_active = chat.stat().st_mtime
-            except OSError:
+                info = chat.lstat()
+                last_active = info.st_mtime
+            except OSError as exc:
+                self.discovery_warning(exc)
                 continue
             if last_active < since:
                 continue
             sid = str(chat.parent).replace("/", "_")
             title_sidecar = chat.with_suffix(chat.suffix + ".title")
-            title = None
-            if not title_sidecar.is_symlink() and title_sidecar.is_file():
-                try:
-                    title = title_sidecar.read_text("utf-8").strip() or None
-                except (OSError, UnicodeError):
-                    pass
+            try:
+                original = util.read_regular(title_sidecar)
+            except FileNotFoundError:
+                original = None
+            except OSError as exc:
+                self.discovery_warning(exc)
+                continue
+            try:
+                title = (original or b"").decode("utf-8").strip() or None
+            except UnicodeError:
+                title = None
             out.append(
                 Session(
                     tool=self.name,
@@ -115,17 +123,16 @@ class AiderAdapter(Adapter):
                     title=title,
                     last_active=last_active,
                     cwd=str(chat.parent),
-                    meta={"chat": str(chat), "sidecar": str(title_sidecar)},
+                    meta={"chat": str(chat), "sidecar": str(title_sidecar),
+                          "version": info, "original": original},
                 )
             )
         return out
 
     def read_transcript(self, session: Session) -> list[Message]:
         chat = Path(session.meta.get("chat") or "")
-        if not chat.exists():
-            return []
         try:
-            text = chat.read_text("utf-8", errors="replace")
+            text = util.read_regular(chat).decode("utf-8", errors="replace")
         except OSError:
             return []
         # Aider's chat history is structured with "####" headers for user
@@ -139,4 +146,10 @@ class AiderAdapter(Adapter):
         # Aider has no native title slot. Persist to a sidecar file so the
         # name sticks in `rename list` across scans.
         sidecar = Path(session.meta["sidecar"])
-        util.atomic_write(sidecar, title.encode("utf-8"))
+        if "version" in session.meta:
+            util.check_unchanged(session.meta["version"], Path(session.meta["chat"]).lstat())
+        expected = session.meta.get("original")
+        if not util.atomic_write(
+            sidecar, title.encode("utf-8"), expected=expected, create_only=expected is None,
+        ):
+            raise RuntimeError("Aider sidecar changed during rename")
