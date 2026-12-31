@@ -86,22 +86,43 @@ def _content_text(content) -> str:
     return ""
 
 
-def _indexed_titles(path: Path) -> dict[str, str]:
+def _thread_fields(con: sqlite3.Connection) -> list[str]:
+    columns = {row[1] for row in con.execute("PRAGMA table_info(threads)")}
+    if not set(_MIN_COLS.split(",")).issubset(columns):
+        raise ValueError("missing Codex thread columns")
+    return [c for c in _FULL_COLS.split(",") if c in columns]
+
+
+def _check_thread(con: sqlite3.Connection, session: Session) -> None:
+    if "version" not in session.meta:
+        return
+    fields = _thread_fields(con)
+    rows = con.execute(
+        f"SELECT {','.join(fields)} FROM threads WHERE id = ?", (session.id,),
+    ).fetchmany(2)
+    if rows != [session.meta["version"]]:
+        raise RuntimeError("Codex thread changed during rename")
+    if "rollout_version" in session.meta:
+        path, info = session.meta["rollout_version"]
+        util.check_unchanged(info, path.lstat())
+
+
+def _indexed_titles(path: Path) -> dict[str, str] | None:
+    """Only an absent index permits the legacy SQL fallback."""
     titles = {}
     try:
-        with path.open(encoding="utf-8", errors="replace") as file:
+        with util.open_regular(path) as file:
             for line in file:
                 try:
-                    entry = json.loads(line)
+                    entry = util.json_object(line, unique_keys=True)
                 except (ValueError, RecursionError):
                     continue
-                if isinstance(entry, dict):
-                    thread_id = entry.get("id")
-                    name = entry.get("thread_name")
-                    if isinstance(thread_id, str) and isinstance(name, str) and name.strip():
-                        titles[thread_id] = name.strip()
-    except OSError:
-        pass
+                thread_id = entry.get("id")
+                name = entry.get("thread_name")
+                if isinstance(thread_id, str) and isinstance(name, str) and name.strip():
+                    titles[thread_id] = name.strip()
+    except FileNotFoundError:
+        return None
     return titles
 
 
@@ -208,10 +229,7 @@ class CodexAdapter(Adapter):
             titles = _indexed_titles(db.parent / _INDEX)
             since_ms = int(since * 1000)
             with connect_read(db) as con:
-                columns = {row[1] for row in con.execute("PRAGMA table_info(threads)")}
-                fields = [c for c in _FULL_COLS.split(",") if c in columns]
-                if not set(_MIN_COLS.split(",")).issubset(columns):
-                    raise ValueError("missing Codex thread columns")
+                fields = _thread_fields(con)
                 rows = con.execute(
                     f"SELECT {','.join(fields)} FROM threads "
                     "WHERE updated_at_ms >= ? ORDER BY updated_at_ms DESC",
@@ -237,11 +255,14 @@ class CodexAdapter(Adapter):
                 Session(
                     tool=self.name,
                     id=r["id"],
-                    title=titles.get(r["id"], r.get("title")),
+                    title=(titles or {}).get(r["id"], r.get("title")),
                     last_active=updated / 1000.0,
                     cwd=r.get("cwd"),
                     meta={
                         "db": str(db),
+                        "version": row,
+                        "indexed": titles is not None,
+                        "indexed_title": (titles or {}).get(r["id"]),
                         "rollout_path": r.get("rollout_path"),
                         "first_user_message": r.get("first_user_message"),
                     },
@@ -254,9 +275,19 @@ class CodexAdapter(Adapter):
         msgs: list[Message] = []
         if isinstance(rollout, str) and rollout:
             try:
-                with open(rollout, "r", encoding="utf-8", errors="replace") as fh:
+                root = Path(os.path.abspath(session.meta["db"])).parent
+                path = root / rollout
+                resolved_root = root.resolve(strict=True)
+                if (
+                    ".." in path.parts
+                    or not (path.is_relative_to(root) or path.is_relative_to(resolved_root))
+                    or not path.resolve(strict=True).is_relative_to(resolved_root)
+                ):
+                    raise OSError("rollout is outside the Codex store")
+                with util.open_regular(path) as fh:
+                    session.meta["rollout_version"] = (path, os.fstat(fh.fileno()))
                     for line in fh:
-                        if '"message"' not in line:
+                        if b'"message"' not in line:
                             continue
                         try:
                             obj = util.json_object(line)
@@ -273,7 +304,7 @@ class CodexAdapter(Adapter):
                         text = _content_text(payload.get("content"))
                         if text.strip():
                             msgs.append(Message(role=role, text=text))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 msgs = []
         if not msgs:
             fum = session.meta.get("first_user_message")
@@ -284,15 +315,25 @@ class CodexAdapter(Adapter):
     def set_title(self, session: Session, title: str) -> None:
         db = Path(session.meta["db"])
         index = db.parent / _INDEX
-        if index.is_symlink():
-            raise OSError(f"refusing to write linked index: {index}")
-        if index.exists():
+        if db.is_symlink():
+            raise OSError(f"refusing to write linked database: {db}")
+        titles = _indexed_titles(index)
+        if titles is not None:
             executable = _find_codex_executable()
             if not executable:
                 raise RuntimeError("Codex CLI is required to update indexed titles")
+            if (session.meta.get("indexed") is False
+                    or titles.get(session.id) != session.meta.get("indexed_title")):
+                raise RuntimeError("Codex index changed during rename")
+            # Release our read transaction before the app server takes its own lock.
+            with connect_read(db) as con:
+                _check_thread(con, session)
             _set_indexed_title(executable, db.parent, session.id, title)
             return
+        if session.meta.get("indexed"):
+            raise RuntimeError("Codex index changed during rename")
         with connect_write(db) as con:
+            _check_thread(con, session)
             result = con.execute(
                 "UPDATE threads SET title = ? WHERE id = ?", (title, session.id)
             )

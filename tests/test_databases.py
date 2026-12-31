@@ -285,3 +285,122 @@ def test_windsurf_tolerates_missing_table_but_reports_locks(tmp_path, monkeypatc
         con.execute("BEGIN EXCLUSIVE")
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             adapter.read_transcript(session)
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+@pytest.mark.parametrize("change", ["title", "updated_at_ms", "archived"])
+def test_codex_changed_thread_never_renamed(tmp_path, monkeypatch, indexed, change):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    db = tmp_path / "state.sqlite"
+    if indexed:
+        (tmp_path / "session_index.jsonl").touch()
+    rpc = Mock()
+    monkeypatch.setattr(codex, "_find_codex_executable", lambda: "codex")
+    monkeypatch.setattr(codex, "_set_indexed_title", rpc)
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE threads(id,title,rollout_path,updated_at_ms,archived)")
+        con.execute("INSERT INTO threads VALUES('id', 'old', NULL, 1000, 0)")
+        con.commit()
+        adapter = codex.CodexAdapter()
+        [session] = adapter.discover(0)
+        con.execute(f"UPDATE threads SET {change} = ?", ("manual" if change == "title" else 1,))
+        con.commit()
+        with pytest.raises(RuntimeError, match="changed"):
+            adapter.set_title(session, "stale")
+        rpc.assert_not_called()
+        assert con.execute("SELECT title FROM threads").fetchone()[0] != "stale"
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted"])
+def test_codex_changed_index_cannot_be_overridden(tmp_path, monkeypatch, change):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    rpc = Mock()
+    monkeypatch.setattr(codex, "_find_codex_executable", lambda: "codex")
+    monkeypatch.setattr(codex, "_set_indexed_title", rpc)
+    index = tmp_path / "session_index.jsonl"
+    index.write_text('{"id":"id","thread_name":"old"}')
+    with closing(sqlite3.connect(tmp_path / "state.sqlite")) as con:
+        con.execute("CREATE TABLE threads(id,title,rollout_path,updated_at_ms)")
+        con.execute("INSERT INTO threads VALUES('id', 'old', NULL, 1000)")
+        con.commit()
+        adapter = codex.CodexAdapter()
+        [session] = adapter.discover(0)
+        if change == "edited":
+            index.write_text('{"id":"id","thread_name":"manual"}')
+        else:
+            index.unlink()
+        with pytest.raises(RuntimeError, match="changed"):
+            adapter.set_title(session, "stale")
+        assert con.execute("SELECT title FROM threads").fetchone()[0] == "old"
+        rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["external", "link", "relative"])
+def test_codex_rollouts_stay_inside_the_session_store(tmp_path, make_symlink, kind):
+    root = tmp_path / "codex"
+    root.mkdir()
+    other = tmp_path / "other.jsonl"
+    other.write_text(json.dumps({"type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": "unrelated project",
+    }}))
+    rollout = other
+    if kind == "link":
+        rollout = root / "chat.jsonl"
+        make_symlink(rollout, other)
+    elif kind == "relative":
+        rollout = root / ".." / other.name
+    session = Session("codex", "id", None, 0, meta={
+        "db": root / "state.sqlite", "rollout_path": str(rollout), "first_user_message": "local",
+    })
+    assert [m.text for m in codex.CodexAdapter().read_transcript(session)] == ["local"]
+
+
+@pytest.mark.parametrize("change", ["name", "isArchived", "lastUpdatedAt", "blob_id", "blob_name"])
+def test_composer_changed_during_naming_rolls_back(tmp_path, monkeypatch, change):
+    db = tmp_path / "state.vscdb"
+    adapter = cursor.CursorAdapter()
+    monkeypatch.setattr(cursor, "_vscdb", lambda: db)
+    header = {"composerId": "id", "name": "old", "lastUpdatedAt": 1000}
+    blob = {"composerId": "id", "name": "old"}
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE ItemTable(key PRIMARY KEY,value)")
+        con.execute("CREATE TABLE cursorDiskKV(key PRIMARY KEY,value)")
+
+        def save():
+            con.execute("INSERT OR REPLACE INTO ItemTable VALUES (?, ?)",
+                        (cursor._HEADERS_KEY, json.dumps({"allComposers": [header]})))
+            con.execute("INSERT OR REPLACE INTO cursorDiskKV VALUES ('composerData:id', ?)",
+                        (json.dumps(blob),))
+            con.commit()
+
+        save()
+        [session] = adapter.discover(0)
+        adapter.read_transcript(session)
+        if change == "blob_id":
+            blob["composerId"] = "another"
+        elif change == "blob_name":
+            blob["name"] = "manual"
+        else:
+            header[change] = "manual" if change == "name" else 1
+        save()
+        with pytest.raises(RuntimeError):
+            adapter.set_title(session, "stale")
+        assert json.loads(cursor._item(con, cursor._HEADERS_KEY))["allComposers"] == [header]
+        assert json.loads(cursor._kv(con, "composerData:id")) == blob
+
+
+def test_codex_new_rollout_activity_before_index_catches_up(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    rollout = tmp_path / "chat.jsonl"
+    rollout.touch()
+    with closing(sqlite3.connect(tmp_path / "state.sqlite")) as con:
+        con.execute("CREATE TABLE threads(id,title,rollout_path,updated_at_ms)")
+        con.execute("INSERT INTO threads VALUES ('id', 'old', ?, 1000)", (str(rollout),))
+        con.commit()
+        adapter = codex.CodexAdapter()
+        [session] = adapter.discover(0)
+        adapter.read_transcript(session)
+        rollout.write_bytes(b'{"type":"response_item"}\n')
+        with pytest.raises(RuntimeError, match="changed"):
+            adapter.set_title(session, "stale")
+        assert con.execute("SELECT title FROM threads").fetchone()[0] == "old"

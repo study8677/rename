@@ -13,6 +13,7 @@ Messages are stored per-bubble at ``cursorDiskKV['bubbleId:<cid>:<bid>']``
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -65,6 +66,10 @@ def _ms_to_epoch(value) -> float:
     return v / 1000.0 if v > 1e12 else v
 
 
+def _blob_version(raw: str | bytes) -> bytes:
+    return hashlib.sha256(raw.encode() if isinstance(raw, str) else raw).digest()
+
+
 def _rich_text(rich) -> str:
     """Best-effort plain text from Cursor's Lexical richText payload."""
     if not rich:
@@ -109,7 +114,7 @@ class CursorAdapter(Adapter):
                 raw = _item(con, _HEADERS_KEY)
             if not raw:
                 return []
-            composers = util.json_object(raw).get("allComposers", [])
+            composers = util.json_object(raw, unique_keys=True).get("allComposers", [])
             if not isinstance(composers, list):
                 raise ValueError("invalid composer headers")
         except (sqlite3.Error, OSError, TypeError, ValueError, RecursionError) as exc:
@@ -138,7 +143,7 @@ class CursorAdapter(Adapter):
                     title=c.get("name") if isinstance(c.get("name"), str) else None,
                     last_active=last_active,
                     cwd=cwd if isinstance(cwd, str) else None,
-                    meta={"db": str(db)},
+                    meta={"db": str(db), "header": c},
                 )
             )
         return out
@@ -150,9 +155,12 @@ class CursorAdapter(Adapter):
             if not raw:
                 return []
             try:
-                data = util.json_object(raw)
+                data = util.json_object(raw, unique_keys=True)
             except (TypeError, ValueError, RecursionError):
                 return []
+            if data.get("composerId", session.id) != session.id or data.get("isArchived"):
+                raise RuntimeError(f"composer {session.id}: invalid or archived conversation")
+            session.meta["blob_version"] = _blob_version(raw)
             headers = data.get("fullConversationHeadersOnly") or []
             if not isinstance(headers, list):
                 return []
@@ -192,26 +200,34 @@ class CursorAdapter(Adapter):
             if not raw or not kraw:
                 raise RuntimeError(f"composer {session.id}: title rows missing")
 
-            data = util.json_object(raw)
-            found = False
-            for c in data.get("allComposers", []):
-                if isinstance(c, dict) and c.get("composerId") == session.id:
-                    c["name"] = title
-                    found = True
-                    break
-            if not found:
+            data = util.json_object(raw, unique_keys=True)
+            matches = [
+                c for c in data.get("allComposers", [])
+                if isinstance(c, dict) and c.get("composerId") == session.id
+            ]
+            if not matches:
                 raise RuntimeError(f"composer {session.id} not in composerHeaders")
-
-            cdata = util.json_object(kraw)
+            header = matches[0]
+            cdata = util.json_object(kraw, unique_keys=True)
+            if (
+                len(matches) != 1 or header.get("isArchived") or cdata.get("isArchived")
+                or cdata.get("composerId", session.id) != session.id
+                or header != session.meta.get("header", header)
+                or ("blob_version" in session.meta
+                    and session.meta["blob_version"] != _blob_version(kraw))
+            ):
+                raise RuntimeError(f"composer {session.id} changed during rename")
+            header["name"] = title
             cdata["name"] = title
 
             r1 = con.execute(
                 "UPDATE ItemTable SET value = ? WHERE key = ?",
-                (json.dumps(data, ensure_ascii=False), _HEADERS_KEY),
+                (json.dumps(data, ensure_ascii=False, allow_nan=False), _HEADERS_KEY),
             )
             r2 = con.execute(
                 "UPDATE cursorDiskKV SET value = ? WHERE key = ?",
-                (json.dumps(cdata, ensure_ascii=False), f"composerData:{session.id}"),
+                (json.dumps(cdata, ensure_ascii=False, allow_nan=False),
+                 f"composerData:{session.id}"),
             )
-            if r1.rowcount < 1 or r2.rowcount < 1:
-                raise RuntimeError(f"composer {session.id}: update affected no rows")
+            if r1.rowcount != 1 or r2.rowcount != 1:
+                raise RuntimeError(f"composer {session.id}: update affected no rows or duplicates")
