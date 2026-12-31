@@ -48,6 +48,7 @@ def test_daemon_descriptors_pagination_and_connection_cleanup(tmp_path, monkeypa
     assert client.port == 44 and "current" not in repr(client)
     for con in connections:
         con.close.assert_called_once()
+        con.getresponse.return_value.close.assert_called_once()
     method, endpoint, body, headers = connections[-1].request.call_args.args
     assert method == "POST" and endpoint.endswith("/ListConversations")
     assert headers["x-antigravity-csrf-token"] == "current"
@@ -91,6 +92,7 @@ def test_native_mixed_rows_and_busy_index(monkeypatch):
     state = {"runState": "RUN_STATE_IDLE", "updateTime": "2025-01-01T00:00:00"}
     rows = [1, {}, {"id": []}, {"id": "broken", "state": 3},
             {"id": "bad_date", "state": {"updateTime": "?"}},
+            {"id": "archived", "state": state, "annotations": {"archived": True}},
             {"id": "idle", "state": state, "metadata": 4},
             {"id": "busy", "state": state}]
     monkeypatch.setattr(ag, "discover_conversations", lambda _: (None, rows))
@@ -144,6 +146,8 @@ def test_companion_skips_bad_entries_and_rejects_truncated_rewrite():
     adapter.set_title(s, "updated")
     if os.name != "nt":
         assert pb.stat().st_mode & 0o777 == 0o640
+    [s] = adapter.discover(0)
+    assert s.title == "updated"
     broken = pb.read_bytes() + b"\x0a\x02\x08"
     pb.write_bytes(broken)
     with pytest.raises(ValueError):
@@ -212,3 +216,69 @@ def test_companion_refuses_link_before_parsing(tmp_path, make_symlink):
     with pytest.raises(OSError, match="symlink"):
         ag.AntigravityAdapter().set_title(session, "new")
     assert target.read_bytes() == b"\xff"
+
+
+@pytest.mark.parametrize("store", ["companion", "vscdb"])
+@pytest.mark.parametrize("change", ["manual", "conflicting_id", "duplicate", "native"])
+def test_legacy_update_rechecks_exact_conversation(tmp_path, monkeypatch, store, change):
+    field = _proto.encode_len_field
+
+    def entry(uid, title):
+        summary = field(1, title)
+        if store == "vscdb":
+            summary = field(1, base64.b64encode(summary))
+        return field(1, uid + field(2, summary))
+
+    db = tmp_path / "state.vscdb"
+    pb = tmp_path / "summaries.pb"
+    adapter = ag.AntigravityAdapter()
+    uid = field(1, b"target")
+    original = entry(uid, b"old")
+    changed = {
+        "manual": entry(uid, b"manual"),
+        "conflicting_id": original + entry(uid + field(1, b"other"), b"unrelated"),
+        "duplicate": original * 2,
+        "native": original,
+    }[change]
+    with closing(sqlite3.connect(db)) as con:
+        if store == "companion":
+            monkeypatch.setattr(ag, "_companion_pb", lambda: pb)
+
+            def write(data):
+                pb.write_bytes(data)
+
+            def read():
+                return pb.read_bytes()
+        else:
+            monkeypatch.setattr(ag, "_state_vscdb", lambda: db)
+            con.execute("CREATE TABLE ItemTable(key PRIMARY KEY,value)")
+
+            def write(data):
+                con.execute("INSERT OR REPLACE INTO ItemTable VALUES(?, ?)",
+                            (ag._KEY, base64.b64encode(data).decode()))
+                con.commit()
+
+            def read():
+                return base64.b64decode(con.execute("SELECT value FROM ItemTable").fetchone()[0])
+
+        write(original)
+        [session] = adapter.discover(0)
+        write(changed)
+        if change == "native":
+            ag._NATIVE_DB.parent.mkdir(parents=True)
+            ag._NATIVE_DB.touch()
+        with pytest.raises((RuntimeError, ValueError)):
+            adapter.set_title(session, "stale")
+        assert read() == changed
+
+
+def test_linked_hub_descriptor_is_ignored(tmp_path, monkeypatch, make_symlink):
+    daemon = tmp_path / "daemon"
+    daemon.mkdir()
+    target = tmp_path / "other.json"
+    target.write_text('{"httpPort":42,"csrfToken":"fixture"}')
+    make_symlink(daemon / "hub_link.json", target)
+    request = Mock(return_value=[])
+    monkeypatch.setattr(native.ConversationService, "list_conversations", request)
+    assert native.discover_conversations(tmp_path) is None
+    request.assert_not_called()

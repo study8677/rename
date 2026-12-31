@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -28,10 +29,10 @@ class ConversationService:
                     "x-antigravity-csrf-token": self.token,
                 },
             )
-            response = connection.getresponse()
-            if response.status != 200:
-                raise RuntimeError(f"Antigravity {method} failed (HTTP {response.status})")
-            return util.json_object(response.read())
+            with closing(connection.getresponse()) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"Antigravity {method} failed (HTTP {response.status})")
+                return util.json_object(response.read(), unique_keys=True)
         finally:
             connection.close()
 
@@ -97,7 +98,7 @@ def discover_conversations(root: Path) -> tuple[ConversationService, list[dict]]
     # Each attempt uses that descriptor's credentials on loopback only.
     for descriptor in sorted((root / "daemon").glob("hub_*.json")):
         try:
-            data = util.json_object(descriptor.read_text(encoding="utf-8"))
+            data = util.json_object(util.read_regular(descriptor), unique_keys=True)
         except (OSError, ValueError, RecursionError):
             continue
         port, token = data.get("httpPort"), data.get("csrfToken")

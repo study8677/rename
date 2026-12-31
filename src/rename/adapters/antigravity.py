@@ -232,8 +232,12 @@ def _summary_field(inner: bytes, field_num: int):
     return None
 
 
-def _rewrite_inner_summary(inner: bytes, new_summary_bytes: bytes) -> bytes:
+def _rewrite_inner_summary(
+    inner: bytes, new_summary_bytes: bytes, expected: bytes | None = None,
+) -> bytes:
     """Replace field 1 (summary) inside CascadeTrajectorySummary."""
+    if expected is not None and inner != expected:
+        raise RuntimeError("Antigravity conversation changed during rename")
     replacement = _proto.encode_len_field(_F_SUMMARY, new_summary_bytes)
     found = False
 
@@ -251,16 +255,28 @@ def _rewrite_inner_summary(inner: bytes, new_summary_bytes: bytes) -> bytes:
 
 
 def _entry_matches(entry_bytes: bytes, target_uid_bytes: bytes) -> bool:
-    for f2, w2, v2, *_ in _proto.iter_fields(entry_bytes):
-        if f2 == 1 and w2 == _proto.WIRE_LEN and v2 == target_uid_bytes:
-            return True
-    return False
+    # Discovery takes the last key. Matching any earlier key could rewrite
+    # another conversation in the same envelope.
+    keys = []
+    values = 0
+    for fn, wt, val, *_ in _proto.iter_fields(entry_bytes):
+        if fn == 1 and wt == _proto.WIRE_LEN:
+            keys.append(val)
+        elif fn == 2 and wt == _proto.WIRE_LEN:
+            values += 1
+    if target_uid_bytes not in keys:
+        return False
+    if len(keys) != 1 or values != 1:
+        raise ValueError("ambiguous Antigravity entry")
+    return True
 
 
 # --------------------------------------------------------------------------- #
 # Rewriting — IDE (base64 envelope + base64 wrapper)
 # --------------------------------------------------------------------------- #
-def _rewrite_vscdb_summary(envelope_b64: str, target_uid: str, new_summary: str) -> str:
+def _rewrite_vscdb_summary(
+    envelope_b64: str, target_uid: str, new_summary: str, expected: bytes | None = None,
+) -> str:
     """Return a new base64 envelope with ``target_uid``'s summary field replaced."""
     envelope = base64.b64decode(envelope_b64, validate=True)
     target_uid_bytes = target_uid.encode("utf-8")
@@ -268,15 +284,14 @@ def _rewrite_vscdb_summary(envelope_b64: str, target_uid: str, new_summary: str)
 
     def rewrite_wrapper(wrapper: bytes) -> bytes:
         # Replace wrapper.value (field 1) = base64(rewritten CascadeTrajectorySummary).
-        b64_inner = None
-        for f3, w3, v3, *_ in _proto.iter_fields(wrapper):
-            if f3 == 1 and w3 == _proto.WIRE_LEN:
-                b64_inner = v3
-                break
-        if b64_inner is None:
-            return wrapper
-        inner = base64.b64decode(b64_inner, validate=True)
-        new_inner = _rewrite_inner_summary(inner, new_summary_bytes)
+        values = [
+            val for fn, wt, val, *_ in _proto.iter_fields(wrapper)
+            if fn == 1 and wt == _proto.WIRE_LEN
+        ]
+        if len(values) != 1:
+            raise ValueError("ambiguous Antigravity summary")
+        inner = base64.b64decode(values[0], validate=True)
+        new_inner = _rewrite_inner_summary(inner, new_summary_bytes, expected)
         new_b64 = base64.b64encode(new_inner)
         return _proto.rewrite(
             wrapper,
@@ -304,7 +319,9 @@ def _rewrite_vscdb_summary(envelope_b64: str, target_uid: str, new_summary: str)
 # --------------------------------------------------------------------------- #
 # Rewriting — Companion App (raw protobuf, no base64)
 # --------------------------------------------------------------------------- #
-def _rewrite_pb_summary(pb_bytes: bytes, target_uid: str, new_summary: str) -> bytes:
+def _rewrite_pb_summary(
+    pb_bytes: bytes, target_uid: str, new_summary: str, expected: bytes | None = None,
+) -> bytes:
     """Return new .pb bytes with ``target_uid``'s summary field replaced."""
     target_uid_bytes = target_uid.encode("utf-8")
     new_summary_bytes = new_summary.encode("utf-8")
@@ -315,7 +332,7 @@ def _rewrite_pb_summary(pb_bytes: bytes, target_uid: str, new_summary: str) -> b
             entry_bytes,
             when=lambda fn, wt, val: fn == 2 and wt == _proto.WIRE_LEN,
             replace=lambda _fn, _wt, val: _proto.encode_len_field(
-                2, _rewrite_inner_summary(val, new_summary_bytes)
+                2, _rewrite_inner_summary(val, new_summary_bytes, expected)
             ),
         )
 
@@ -330,9 +347,7 @@ def _rewrite_pb_summary(pb_bytes: bytes, target_uid: str, new_summary: str) -> b
 
 def _confirm_summary(entries: list[tuple[str, bytes]], session_id: str, title: str) -> None:
     updated = [inner for uid, inner in entries if uid == session_id]
-    if not updated or any(
-        _summary_field(inner, _F_SUMMARY) != title.encode("utf-8") for inner in updated
-    ):
+    if len(updated) != 1 or _summary_field(updated[0], _F_SUMMARY) != title.encode("utf-8"):
         raise RuntimeError("Antigravity conversation title was not updated")
 
 
@@ -412,6 +427,9 @@ class AntigravityAdapter(Adapter):
             uid = conversation.get("id")
             if not isinstance(uid, str) or not uid:
                 continue
+            annotations = conversation.get("annotations")
+            if isinstance(annotations, dict) and annotations.get("archived"):
+                continue
             state = conversation.get("state", {})
             if not isinstance(state, dict):
                 continue
@@ -464,7 +482,8 @@ class AntigravityAdapter(Adapter):
             if last_active and last_active < since:
                 return None
             cwd = _first_workspace_uri(_summary_field(inner, _F_WORKSPACES))
-        except (ValueError, IndexError, UnicodeDecodeError):
+        except (ValueError, IndexError) as exc:
+            self.discovery_warning(exc)
             return None
         return Session(
             tool=self.name,
@@ -472,7 +491,7 @@ class AntigravityAdapter(Adapter):
             title=title or None,
             last_active=last_active,
             cwd=cwd,
-            meta=meta,
+            meta={**meta, "original": inner},
         )
 
     def _discover_vscdb(self, since: float) -> list[Session]:
@@ -513,7 +532,7 @@ class AntigravityAdapter(Adapter):
         if not pb:
             return []
         try:
-            data = pb.read_bytes()
+            data = util.read_regular(pb)
         except OSError as exc:
             self.discovery_warning(exc)
             return []
@@ -541,7 +560,8 @@ class AntigravityAdapter(Adapter):
         # the .md alongside is the full document. We treat them as ``user``
         # turns so the heuristic namer (which only inspects user messages) can
         # use them too.
-        if not session.id or session.id in (".", "..") or Path(session.id).name != session.id:
+        if (not session.id or session.id.endswith((".", " ")) or "\x00" in session.id
+                or Path(session.id).name != session.id):
             return []
         brain = _BRAIN_DIR / session.id
         if brain.is_symlink() or not brain.is_dir():
@@ -551,13 +571,9 @@ class AntigravityAdapter(Adapter):
 
         # 1) Short, agent-authored summaries first — high signal density.
         for meta in sorted(brain.glob("*.metadata.json")):
-            if meta.is_symlink():
-                continue
             try:
-                data = json.loads(meta.read_text("utf-8"))
+                data = util.json_object(util.read_regular(meta))
             except (OSError, ValueError, RecursionError):
-                continue
-            if not isinstance(data, dict):
                 continue
             summary = data.get("summary")
             if not isinstance(summary, str) or not summary.strip():
@@ -572,10 +588,9 @@ class AntigravityAdapter(Adapter):
 
         # 2) Full markdown bodies — fuller context for LLM namers.
         for md in sorted(brain.glob("*.md")):
-            if md.is_symlink():
-                continue
             try:
-                text = md.read_text("utf-8", errors="replace").strip()
+                with util.open_regular(md) as source:
+                    text = source.read(4 * (_MAX_MD_CHARS + 1)).decode("utf-8", "replace").strip()
             except OSError:
                 continue
             if not text:
@@ -594,6 +609,8 @@ class AntigravityAdapter(Adapter):
             session.meta["service"].set_title(
                 session.id, title, session.title, session.meta["updated"]
             )
+        elif _NATIVE_DB.is_file():
+            raise RuntimeError("Antigravity switched to the native store during rename")
         elif store == "companion":
             self._set_title_companion(session, title)
         else:
@@ -607,13 +624,15 @@ class AntigravityAdapter(Adapter):
             ).fetchone()
             if not row or not row[0]:
                 raise RuntimeError("trajectorySummaries row missing")
-            new_value = _rewrite_vscdb_summary(row[0], session.id, title)
+            new_value = _rewrite_vscdb_summary(
+                row[0], session.id, title, session.meta.get("original"),
+            )
             _confirm_summary(_parse_vscdb_entries(new_value), session.id, title)
             r = con.execute(
                 "UPDATE ItemTable SET value = ? WHERE key = ?", (new_value, _KEY)
             )
-            if r.rowcount < 1:
-                raise RuntimeError("trajectorySummaries update affected no rows")
+            if r.rowcount != 1:
+                raise RuntimeError("expected one trajectorySummaries row")
 
     def _set_title_companion(self, session: Session, title: str) -> None:
         # Atomic-rename write: build new bytes, write to sibling tmp, replace.
@@ -622,6 +641,6 @@ class AntigravityAdapter(Adapter):
         # caveat. We don't try to open the original for writing, only read it.
         pb_path = Path(session.meta["pb"])
         data = util.read_regular(pb_path)
-        new_data = _rewrite_pb_summary(data, session.id, title)
+        new_data = _rewrite_pb_summary(data, session.id, title, session.meta.get("original"))
         _confirm_summary(_parse_pb_entries(new_data), session.id, title)
         util.atomic_write(pb_path, new_data, expected=data)
