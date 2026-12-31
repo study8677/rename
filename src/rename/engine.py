@@ -21,9 +21,11 @@ with thousands of old sessions, and `rename once --limit N` renames just a batch
 from __future__ import annotations
 
 import time
+from collections import Counter
 from collections.abc import Callable
 
 from . import util
+from .adapters import is_available
 from .adapters.base import Adapter
 from .config import Config
 from .models import RenamePlan, Session
@@ -43,6 +45,8 @@ class Engine:
         self.adapters = adapters
         self.namer = namer
         self.state = state
+        self._preview_start: float | None = None
+        self.last_pass_failed = False
 
     # -- assessment (never calls the namer) -------------------------------- #
     def _assess(
@@ -52,6 +56,7 @@ class Engine:
         now_ts: float,
         *,
         include_historical: bool = False,
+        targeted: bool = False,
     ):
         """Return (status, sig, msgs) without naming. status is one of
         historical | active | blocked | no-activity | namer-artifact | thin | unchanged | candidate.
@@ -71,7 +76,9 @@ class Engine:
         if s.rename_block_reason:
             return ("blocked", None, None)
         prev = self.state.get(adapter.name, s.id)
-        if prev and prev.get("seen_active") == s.last_active:
+        # A manual pass can relax the substance gate after a previous thin
+        # result. Still check content_sig below to respect manual title edits.
+        if not targeted and prev and prev.get("seen_active") == s.last_active:
             return ("no-activity", None, None)
         if util.is_namer_artifact(s.title):
             return ("namer-artifact", None, None)
@@ -160,9 +167,14 @@ class Engine:
             reason=f"idle {util.fmt_dur(s.idle_seconds(now_ts))}",
         )
 
-    def plan(self, now_ts: float | None = None, *, include_historical: bool = False):
+    def plan(
+        self, now_ts: float | None = None, *, include_historical: bool = False,
+        limit: int | None = None,
+    ):
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative")
         now_ts = util.now() if now_ts is None else now_ts
-        since = now_ts - self.cfg.max_age_days * 86400
+        since = 0.0 if include_historical else now_ts - self.cfg.max_age_days * 86400
         plans: list[tuple[Adapter, RenamePlan]] = []
         alive: set[tuple[str, str]] = set()
         healthy: set[str] = set()
@@ -172,9 +184,17 @@ class Engine:
             except Exception as exc:
                 util.log(f"{adapter.name}: discover failed: {exc}", level="warn")
                 continue
-            healthy.add(adapter.name)
+            if not getattr(adapter, "discovery_incomplete", False):
+                healthy.add(adapter.name)
+            counts = Counter(s.id for s in sessions)
+            alive.update((adapter.name, sid) for sid in counts)
+            if limit is not None:
+                # Never send transcripts for hidden preview rows to the namer.
+                sessions = sorted(sessions, key=lambda s: s.last_active, reverse=True)[:limit]
             for s in sessions:
-                alive.add((adapter.name, s.id))
+                if counts[s.id] > 1:
+                    plans.append((adapter, RenamePlan(s, "skip", reason="ambiguous session ID")))
+                    continue
                 try:
                     plans.append(
                         (
@@ -207,40 +227,73 @@ class Engine:
         engine can rename sessions that existed before the daemon started
         watching this machine (the GUI's "Rename historical sessions" button).
         Returns (renamed, total_candidates)."""
+        self.last_pass_failed = False
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative")
+        if not self.cfg.dry_run:
+            self.state.prepare_pass()
         now_ts = util.now()
         # On the very first pass we record a baseline so future automatic
         # passes only touch newly-active conversations. Per-session forced
         # renames and explicit historical passes bypass this.
-        baseline_was_set = self.state.baseline() is not None
-        if (
-            not baseline_was_set
-            and session_filter is None
-            and not include_historical
-        ):
-            self.state.ensure_baseline(now_ts)
+        first_pass = (
+            self.state.baseline() is None and session_filter is None and not include_historical
+        )
+        preview_start = None
+        if first_pass:
+            if not self.cfg.dry_run:
+                self.state.ensure_baseline(now_ts)
+            else:
+                if self._preview_start is None:
+                    self._preview_start = now_ts
+                preview_start = self._preview_start
         since = now_ts - self.cfg.max_age_days * 86400
         if limit is None:
             limit = self.cfg.batch_size or 0
 
         # When the user explicitly clicks "Rename historical sessions", they
         # want the whole backlog, regardless of cfg.max_age_days.
-        if include_historical:
+        if include_historical or session_filter is not None:
             since = 0.0
 
         candidates: list[tuple[Adapter, Session, str, list]] = []
         alive: set[tuple[str, str]] = set()
         healthy: set[str] = set()
+        discovered: list[tuple[Adapter, list[Session]]] = []
+        targets: Counter[str] = Counter()
         for adapter in self.adapters:
             try:
                 sessions = adapter.discover(since)
             except Exception as exc:
+                # Targeted passes report missing IDs after checking every tool.
+                if session_filter is None:
+                    self.last_pass_failed = True
                 util.log(f"{adapter.name}: discover failed: {exc}", level="warn")
                 continue
-            healthy.add(adapter.name)
+            if not getattr(adapter, "discovery_incomplete", False):
+                # A daemon may outlive a mounted store. Its disappearance
+                # does not mean every previously tracked session was deleted.
+                if getattr(adapter, "prune_missing", True) and (sessions or is_available(adapter)):
+                    healthy.add(adapter.name)
+            elif session_filter is None and not getattr(adapter, "discovery_offline", False):
+                self.last_pass_failed = True
+            if session_filter is not None:
+                sessions = [s for s in sessions if s.id in session_filter]
+                targets.update(s.id for s in sessions)
+            discovered.append((adapter, sessions))
+
+        # Automatic state is keyed by (tool, id). A manual --session ID must
+        # also identify exactly one conversation across the selected tools.
+        for adapter, sessions in discovered:
+            counts = targets if session_filter is not None else Counter(s.id for s in sessions)
             for s in sessions:
-                if session_filter is not None and s.id not in session_filter:
-                    continue
                 alive.add((adapter.name, s.id))
+                if counts[s.id] > 1:
+                    self.last_pass_failed = True
+                    util.log(f"{adapter.name}: ambiguous session ID {s.short_id}", level="warn")
+                    continue
+                if preview_start is not None and s.last_active < preview_start:
+                    continue
                 try:
                     status, sig, msgs = self._assess(
                         adapter,
@@ -248,16 +301,27 @@ class Engine:
                         now_ts,
                         # Per-session forced renames bypass the baseline gate.
                         include_historical=include_historical or session_filter is not None,
+                        targeted=session_filter is not None,
                     )
                 except Exception as exc:
+                    self.last_pass_failed = True
                     util.log(
                         f"{adapter.name}: assessing {s.short_id} failed: {exc}", level="warn"
                     )
                     continue
                 if status == "candidate":
                     candidates.append((adapter, s, sig, msgs))
+                elif status == "blocked" and session_filter is not None:
+                    self.last_pass_failed = True
+                    util.log(f"{adapter.name}: {s.short_id}: {s.rename_block_reason}", level="warn")
                 elif not self.cfg.dry_run:
                     self._record_skip(adapter, s, status, sig, now_ts)
+
+        if session_filter is not None:
+            missing = session_filter - {sid for _, sid in alive}
+            if missing:
+                self.last_pass_failed = True
+                util.log(f"session(s) not found: {', '.join(sorted(missing))}", level="warn")
 
         candidates.sort(key=lambda c: c[1].last_active, reverse=True)
         total = len(candidates)
@@ -276,9 +340,12 @@ class Engine:
             try:
                 title = self._name(adapter, s, msgs)
             except Exception as exc:
+                self.last_pass_failed = True
                 util.log(f"{adapter.name}: naming {s.short_id} failed: {exc}", level="warn")
                 continue
             if not title:
+                self.last_pass_failed = True
+                util.log(f"{adapter.name}: no title returned for {s.short_id}", level="warn")
                 continue  # transient namer miss — retry next pass
             if s.title and title.casefold() == s.title.casefold():
                 if not self.cfg.dry_run:
@@ -294,6 +361,7 @@ class Engine:
             try:
                 adapter.set_title(s, title)
             except Exception as exc:
+                self.last_pass_failed = True
                 util.log(f"{adapter.name}: rename {s.short_id} failed: {exc}", level="warn")
                 continue
             self.state.update(
@@ -308,7 +376,7 @@ class Engine:
         if not self.cfg.dry_run:
             # A targeted pass only tracks the selected sessions in alive.
             if session_filter is None:
-                self.state.prune(alive, healthy)
+                self.state.prune(alive, healthy, since=since)
             self.state.save()
         return renamed, total
 

@@ -22,17 +22,21 @@ def read_varint(buf: bytes, i: int) -> tuple[int, int]:
     n = 0
     shift = 0
     while True:
+        if i >= len(buf):
+            raise ValueError("truncated varint")
         b = buf[i]
+        if shift == 63 and b > 1:
+            raise ValueError("varint too long")
         i += 1
         n |= (b & 0x7F) << shift
         if b < 0x80:
             return n, i
         shift += 7
-        if shift >= 64:
-            raise ValueError("varint too long")
 
 
 def write_varint(n: int) -> bytes:
+    if not 0 <= n < 1 << 64:
+        raise ValueError("varint out of range")
     out = bytearray()
     while True:
         b = n & 0x7F
@@ -57,6 +61,8 @@ def iter_fields(buf: bytes):
         start = i
         tag, i = read_varint(buf, i)
         fn = tag >> 3
+        if not 0 < fn < 1 << 29:
+            raise ValueError("invalid field number")
         wt = tag & 7
         if wt == WIRE_LEN:
             ln, i = read_varint(buf, i)
@@ -72,6 +78,8 @@ def iter_fields(buf: bytes):
             i += 4
         else:
             raise ValueError(f"unsupported wire type {wt}")
+        if i > n:
+            raise ValueError("truncated protobuf field")
         yield fn, wt, val, start, i
 
 
@@ -86,7 +94,7 @@ def rewrite(buf: bytes, *, when, replace) -> bytes:
     ``replace(fn, wt, val) -> bytes`` (the bytes returned are the *full* field
     including its tag and length prefix — use ``encode_len_field`` etc.).
 
-    Other fields are re-emitted verbatim. Unknown trailing bytes are preserved.
+    Other fields are re-emitted verbatim. Malformed fields abort the rewrite.
     """
     out = bytearray()
     for fn, wt, val, start, end in iter_fields(buf):

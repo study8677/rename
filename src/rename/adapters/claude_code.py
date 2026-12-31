@@ -10,8 +10,11 @@ which is the safest possible write.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
+from .. import util
 from ..models import Message, Session
 from .base import Adapter
 
@@ -32,36 +35,33 @@ def _content_text(content) -> str:
             for b in content
             if isinstance(b, dict) and b.get("type") == "text"
         ]
-        return "\n".join(p for p in parts if p)
+        return "\n".join(p for p in parts if isinstance(p, str) and p)
     return ""
 
 
 def _last_ai_title(path: Path, *, window: int = 1_000_000) -> str | None:
     """Find the most recent ai-title by scanning the tail of the file."""
     try:
-        size = path.stat().st_size
+        with util.open_regular(path) as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = max(0, size - window - 1)
+            fh.seek(start)
+            buf = fh.read(window + 1)
     except OSError:
         return None
-    if size == 0:
-        return None
-    want = min(size, window)
-    with open(path, "rb") as fh:
-        fh.seek(size - want)
-        buf = fh.read(want)
-    if want < size:  # drop a possibly-truncated leading line
-        nl = buf.find(b"\n")
-        if nl != -1:
-            buf = buf[nl + 1 :]
-    last: bytes | None = None
-    for line in buf.split(b"\n"):
-        if _AI_TITLE in line:
-            last = line
-    if last is None:
-        return None
-    try:
-        return json.loads(last.decode("utf-8", "replace")).get("aiTitle")
-    except json.JSONDecodeError:
-        return None
+    if start > 0:
+        buf = buf.partition(b"\n")[2]
+    for line in reversed(buf.split(b"\n")):
+        if _AI_TITLE not in line:
+            continue
+        try:
+            record = util.json_object(line)
+        except (ValueError, RecursionError):
+            continue
+        title = record.get("aiTitle")
+        if record.get("type") == "ai-title" and isinstance(title, str):
+            return title
+    return None
 
 
 class ClaudeCodeAdapter(Adapter):
@@ -72,18 +72,18 @@ class ClaudeCodeAdapter(Adapter):
         return _projects_root().is_dir()
 
     def discover(self, since: float) -> list[Session]:
+        self.discovery_incomplete = False
         root = _projects_root()
         if not root.is_dir():
             return []
         out: list[Session] = []
-        for proj in root.iterdir():
-            if not proj.is_dir():
+        for proj, project_info in self._entries(root):
+            if not stat.S_ISDIR(project_info.st_mode):
                 continue
-            for f in proj.glob("*.jsonl"):
-                try:
-                    mtime = f.stat().st_mtime
-                except OSError:
+            for f, info in self._entries(proj, ".jsonl"):
+                if not stat.S_ISREG(info.st_mode):
                     continue
+                mtime = info.st_mtime
                 if mtime < since:
                     continue
                 out.append(
@@ -93,7 +93,7 @@ class ClaudeCodeAdapter(Adapter):
                         title=_last_ai_title(f),
                         last_active=mtime,
                         cwd=None,
-                        meta={"path": str(f), "project": proj.name},
+                        meta={"path": str(f), "project": proj.name, "version": info},
                     )
                 )
         return out
@@ -106,24 +106,31 @@ class ClaudeCodeAdapter(Adapter):
         msgs: list[Message] = []
         last_user: str | None = None
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
+            with util.open_regular(path) as fh:
+                for raw in fh:
+                    line = raw.decode("utf-8", errors="replace")
                     is_prompt = '"last-prompt"' in line
                     is_asst = '"assistant"' in line
                     if not (is_prompt or is_asst):
                         continue
                     try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
+                        obj = util.json_object(line)
+                    except (ValueError, RecursionError):
                         continue
                     typ = obj.get("type")
                     if typ == "last-prompt":
-                        prompt = (obj.get("lastPrompt") or "").strip()
+                        prompt = obj.get("lastPrompt")
+                        if not isinstance(prompt, str):
+                            continue
+                        prompt = prompt.strip()
                         if prompt and prompt != last_user:
                             msgs.append(Message(role="user", text=prompt))
                             last_user = prompt
                     elif typ == "assistant":
-                        text = _content_text((obj.get("message") or {}).get("content"))
+                        message = obj.get("message")
+                        if not isinstance(message, dict):
+                            continue
+                        text = _content_text(message.get("content"))
                         if text.strip():
                             msgs.append(Message(role="assistant", text=text))
         except OSError:
@@ -140,7 +147,8 @@ class ClaudeCodeAdapter(Adapter):
         # One handle in append mode: the write always lands at EOF (O_APPEND)
         # regardless of where we seek to read, so there's no check-then-write
         # gap. A leading newline is added only if the file doesn't end in one.
-        with open(path, "a+b") as fh:
+        with util.open_regular(path, append=True) as fh:
+            util.check_unchanged(session.meta.get("version"), os.fstat(fh.fileno()))
             fh.seek(0, 2)
             prefix = b""
             if fh.tell() > 0:

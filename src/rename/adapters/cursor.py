@@ -13,10 +13,14 @@ Messages are stored per-bubble at ``cursorDiskKV['bubbleId:<cid>:<bid>']``
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
+import sqlite3
 from pathlib import Path
 
+from .. import util
 from ..models import Message, Session
 from ._sqlite import connect_read, connect_write
 from .base import Adapter
@@ -35,7 +39,7 @@ def _vscdb() -> Path | None:
     if appdata:
         candidates.append(Path(appdata) / "Cursor/User/globalStorage/state.vscdb")
     for c in candidates:
-        if c.exists():
+        if c.is_file():
             return c
     return None
 
@@ -55,9 +59,15 @@ def _kv(con, key: str) -> str | None:
 def _ms_to_epoch(value) -> float:
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(v):
         return 0.0
     return v / 1000.0 if v > 1e12 else v
+
+
+def _blob_version(raw: str | bytes) -> bytes:
+    return hashlib.sha256(raw.encode() if isinstance(raw, str) else raw).digest()
 
 
 def _rich_text(rich) -> str:
@@ -67,7 +77,7 @@ def _rich_text(rich) -> str:
     if isinstance(rich, str):
         try:
             rich = json.loads(rich)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return rich
     out: list[str] = []
 
@@ -75,8 +85,7 @@ def _rich_text(rich) -> str:
         if isinstance(node, dict):
             if isinstance(node.get("text"), str):
                 out.append(node["text"])
-            for child in node.get("children", []) or []:
-                walk(child)
+            walk(node.get("children"))
         elif isinstance(node, list):
             for child in node:
                 walk(child)
@@ -89,86 +98,94 @@ class CursorAdapter(Adapter):
     name = "cursor"
     label = "Cursor"
 
+    def _database(self) -> Path | None:
+        return _vscdb()
+
     def available(self) -> bool:
-        return _vscdb() is not None
+        return self._database() is not None
 
     def discover(self, since: float) -> list[Session]:
-        db = _vscdb()
+        self.discovery_incomplete = False
+        db = self._database()
         if not db:
             return []
-        con = connect_read(db)
         try:
-            raw = _item(con, _HEADERS_KEY)
+            with connect_read(db) as con:
+                raw = _item(con, _HEADERS_KEY)
             if not raw:
                 return []
-            try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
-                return []
-            out: list[Session] = []
-            for c in data.get("allComposers", []):
-                if not isinstance(c, dict) or c.get("isArchived"):
-                    continue
-                cid = c.get("composerId")
-                if not cid:
-                    continue
-                last_active = _ms_to_epoch(
-                    c.get("lastUpdatedAt") or c.get("createdAt") or 0
+            composers = util.json_object(raw, unique_keys=True).get("allComposers", [])
+            if not isinstance(composers, list):
+                raise ValueError("invalid composer headers")
+        except (sqlite3.Error, OSError, TypeError, ValueError, RecursionError) as exc:
+            self.discovery_warning(exc)
+            return []
+        out: list[Session] = []
+        for c in composers:
+            if not isinstance(c, dict) or c.get("isArchived"):
+                continue
+            cid = c.get("composerId")
+            if not isinstance(cid, str) or not cid:
+                continue
+            last_active = _ms_to_epoch(
+                c.get("lastUpdatedAt") or c.get("createdAt") or 0
+            )
+            if last_active < since:
+                continue
+            cwd = None
+            wid = c.get("workspaceIdentifier")
+            if isinstance(wid, dict) and isinstance(wid.get("uri"), dict):
+                cwd = wid["uri"].get("path")
+            out.append(
+                Session(
+                    tool=self.name,
+                    id=cid,
+                    title=c.get("name") if isinstance(c.get("name"), str) else None,
+                    last_active=last_active,
+                    cwd=cwd if isinstance(cwd, str) else None,
+                    meta={"db": str(db), "header": c},
                 )
-                if last_active < since:
-                    continue
-                cwd = None
-                wid = c.get("workspaceIdentifier")
-                if isinstance(wid, dict):
-                    cwd = (wid.get("uri") or {}).get("path")
-                out.append(
-                    Session(
-                        tool=self.name,
-                        id=cid,
-                        title=c.get("name"),
-                        last_active=last_active,
-                        cwd=cwd,
-                        meta={"db": str(db)},
-                    )
-                )
-            return out
-        finally:
-            con.close()
+            )
+        return out
 
     def read_transcript(self, session: Session) -> list[Message]:
         db = session.meta["db"]
-        con = connect_read(db)
-        try:
+        with connect_read(db) as con:
             raw = _kv(con, f"composerData:{session.id}")
             if not raw:
                 return []
             try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
+                data = util.json_object(raw, unique_keys=True)
+            except (TypeError, ValueError, RecursionError):
                 return []
+            if data.get("composerId", session.id) != session.id or data.get("isArchived"):
+                raise RuntimeError(f"composer {session.id}: invalid or archived conversation")
+            session.meta["blob_version"] = _blob_version(raw)
             headers = data.get("fullConversationHeadersOnly") or []
+            if not isinstance(headers, list):
+                return []
             msgs: list[Message] = []
             for h in headers[-_MAX_BUBBLES:]:
                 if not isinstance(h, dict):
                     continue
                 bid = h.get("bubbleId")
-                if not bid:
+                if not isinstance(bid, str) or not bid:
                     continue
                 braw = _kv(con, f"bubbleId:{session.id}:{bid}")
                 if not braw:
                     continue
                 try:
-                    b = json.loads(braw)
-                except json.JSONDecodeError:
+                    b = util.json_object(braw)
+                except (TypeError, ValueError, RecursionError):
                     continue
-                text = (b.get("text") or "").strip() or _rich_text(b.get("richText"))
+                plain = b.get("text")
+                text = plain.strip() if isinstance(plain, str) else ""
+                text = text or _rich_text(b.get("richText"))
                 if not text:
                     continue
                 role = "user" if b.get("type") == 1 else "assistant"
                 msgs.append(Message(role=role, text=text))
             return msgs
-        finally:
-            con.close()
 
     def set_title(self, session: Session, title: str) -> None:
         # Both title copies (list registry + per-composer blob) must move
@@ -177,41 +194,40 @@ class CursorAdapter(Adapter):
         # and roll back on any error so we never commit a half update. Raising
         # here lets the engine log a warning and *not* record a false success.
         db = session.meta["db"]
-        con = connect_write(db)
-        con.isolation_level = None  # we manage the transaction explicitly
-        try:
-            con.execute("BEGIN IMMEDIATE")
+        with connect_write(db) as con:
             raw = _item(con, _HEADERS_KEY)
             kraw = _kv(con, f"composerData:{session.id}")
             if not raw or not kraw:
                 raise RuntimeError(f"composer {session.id}: title rows missing")
 
-            data = json.loads(raw)
-            found = False
-            for c in data.get("allComposers", []):
-                if isinstance(c, dict) and c.get("composerId") == session.id:
-                    c["name"] = title
-                    found = True
-                    break
-            if not found:
+            data = util.json_object(raw, unique_keys=True)
+            matches = [
+                c for c in data.get("allComposers", [])
+                if isinstance(c, dict) and c.get("composerId") == session.id
+            ]
+            if not matches:
                 raise RuntimeError(f"composer {session.id} not in composerHeaders")
-
-            cdata = json.loads(kraw)
+            header = matches[0]
+            cdata = util.json_object(kraw, unique_keys=True)
+            if (
+                len(matches) != 1 or header.get("isArchived") or cdata.get("isArchived")
+                or cdata.get("composerId", session.id) != session.id
+                or header != session.meta.get("header", header)
+                or ("blob_version" in session.meta
+                    and session.meta["blob_version"] != _blob_version(kraw))
+            ):
+                raise RuntimeError(f"composer {session.id} changed during rename")
+            header["name"] = title
             cdata["name"] = title
 
             r1 = con.execute(
                 "UPDATE ItemTable SET value = ? WHERE key = ?",
-                (json.dumps(data, ensure_ascii=False), _HEADERS_KEY),
+                (json.dumps(data, ensure_ascii=False, allow_nan=False), _HEADERS_KEY),
             )
             r2 = con.execute(
                 "UPDATE cursorDiskKV SET value = ? WHERE key = ?",
-                (json.dumps(cdata, ensure_ascii=False), f"composerData:{session.id}"),
+                (json.dumps(cdata, ensure_ascii=False, allow_nan=False),
+                 f"composerData:{session.id}"),
             )
-            if r1.rowcount < 1 or r2.rowcount < 1:
-                raise RuntimeError(f"composer {session.id}: update affected no rows")
-            con.commit()
-        except Exception:
-            con.rollback()
-            raise
-        finally:
-            con.close()
+            if r1.rowcount != 1 or r2.rowcount != 1:
+                raise RuntimeError(f"composer {session.id}: update affected no rows or duplicates")

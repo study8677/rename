@@ -9,6 +9,9 @@ from typing import Any
 
 from . import util
 
+# Keep durations representable by time.sleep and SQLite millisecond cutoffs.
+MAX_COUNT = 2**31 - 1
+
 ALL_TOOLS = (
     "claude-code",
     "codex",
@@ -107,36 +110,61 @@ class Config:
         return opts if isinstance(opts, dict) else {}
 
 
-def load(path: Path | None = None) -> Config:
-    """Load config from disk, falling back to defaults for anything missing."""
+def load(path: Path | None = None, *, preview: bool = False, strict: bool = False) -> Config:
+    """Use defaults for missing settings. Naming requires a readable config."""
     path = path or util.config_path()
     raw: dict[str, Any] = {}
-    if path.exists():
-        try:
-            raw = tomllib.loads(path.read_text("utf-8"))
-        except (tomllib.TOMLDecodeError, OSError) as exc:
-            util.log(f"could not read config at {path}: {exc}", level="warn")
-            raw = {}
+    try:
+        # Allow dotfile symlinks, but only read a regular file at their target.
+        raw = tomllib.loads(util.read_regular(path.resolve(strict=True)).decode("utf-8"))
+    except FileNotFoundError:
+        if strict and (not preview or path.is_symlink()):
+            raise OSError(f"could not find config at {path}") from None
+        if preview:
+            # Match what ensure_default would install, without writing it.
+            raw = tomllib.loads(DEFAULT_TOML)
+    except (ValueError, OSError, RuntimeError) as exc:
+        if strict:
+            # Defaults could silently re-enable writes or an external namer.
+            raise OSError(f"could not read config at {path}: {exc}") from exc
+        util.log(f"could not read config at {path}: {exc}", level="warn")
 
     cfg = Config(raw=raw)
-    cfg.idle_seconds = int(raw.get("idle_seconds", cfg.idle_seconds))
-    cfg.poll_seconds = int(raw.get("poll_seconds", cfg.poll_seconds))
-    cfg.batch_size = int(raw.get("batch_size", cfg.batch_size))
-    cfg.namer = str(raw.get("namer", cfg.namer))
-    cfg.max_age_days = int(raw.get("max_age_days", cfg.max_age_days))
-    cfg.min_user_messages = int(raw.get("min_user_messages", cfg.min_user_messages))
-    cfg.dry_run = bool(raw.get("dry_run", cfg.dry_run))
+    for key in ("idle_seconds", "poll_seconds", "batch_size", "max_age_days",
+                "min_user_messages"):
+        value = raw.get(key, getattr(cfg, key))
+        minimum = 1 if key == "poll_seconds" else 0
+        if type(value) is int and minimum <= value <= MAX_COUNT:
+            setattr(cfg, key, value)
+        else:
+            util.log(f"invalid {key}, using {getattr(cfg, key)}", level="warn")
 
-    tools = raw.get("tools")
-    if isinstance(tools, list) and tools:
-        cfg.tools = tuple(str(t) for t in tools if t in ALL_TOOLS)
+    namer = raw.get("namer", cfg.namer)
+    if isinstance(namer, str) and namer.strip():
+        cfg.namer = namer.strip().lower()
+    else:
+        cfg.namer = "heuristic"
+        util.log("invalid namer, using heuristic", level="warn")
+    dry_run = raw.get("dry_run", cfg.dry_run)
+    if isinstance(dry_run, bool):
+        cfg.dry_run = dry_run
+    else:
+        util.log("invalid dry_run, using preview mode", level="warn")
+        cfg.dry_run = True
+
+    tools = raw.get("tools", cfg.tools)
+    if "tools" in raw:
+        if not isinstance(tools, list):
+            util.log("invalid tools, disabling discovery", level="warn")
+            tools = []
+        cfg.tools = tuple(dict.fromkeys(t for t in tools if t in ALL_TOOLS))
     return cfg
 
 
 def ensure_default(path: Path | None = None) -> Path:
     """Create the default config file if absent. Returns its path."""
     path = path or util.config_path()
-    if not path.exists():
+    if not path.is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(DEFAULT_TOML, "utf-8")
+        util.atomic_write(path, DEFAULT_TOML.encode("utf-8"), create_only=True)
     return path

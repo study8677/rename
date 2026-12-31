@@ -18,10 +18,11 @@ objects, and a ``project`` hint for cwd.
 
 from __future__ import annotations
 
-import json
 import os
+import stat
 from pathlib import Path
 
+from .. import util
 from ..models import Message, Session
 from .base import Adapter
 
@@ -50,15 +51,19 @@ class ZedAdapter(Adapter):
         return _store_dir() is not None
 
     def discover(self, since: float) -> list[Session]:
+        self.discovery_incomplete = False
         root = _store_dir()
         if not root:
             return []
         out: list[Session] = []
-        for path in root.glob("*.json"):
+        for path, info in self._entries(root, ".json"):
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            last_active = info.st_mtime
             try:
-                data = json.loads(path.read_text("utf-8"))
-                last_active = path.stat().st_mtime
-            except (OSError, json.JSONDecodeError):
+                data = util.json_object(util.read_regular(path).decode("utf-8"), unique_keys=True)
+            except (OSError, ValueError, RecursionError) as exc:
+                self.discovery_warning(exc)
                 continue
             if last_active < since:
                 continue
@@ -75,21 +80,22 @@ class ZedAdapter(Adapter):
                     title=title if isinstance(title, str) and title.strip() else None,
                     last_active=last_active,
                     cwd=cwd if isinstance(cwd, str) else None,
-                    meta={"file": str(path)},
+                    meta={"file": str(path), "version": info},
                 )
             )
         return out
 
     def read_transcript(self, session: Session) -> list[Message]:
         path = Path(session.meta.get("file") or "")
-        if not path.exists():
-            return []
         try:
-            data = json.loads(path.read_text("utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = util.json_object(util.read_regular(path).decode("utf-8"), unique_keys=True)
+        except (OSError, ValueError, RecursionError):
             return []
         msgs: list[Message] = []
-        for item in (data.get("messages") or [])[-_MAX_MESSAGES:]:
+        items = data.get("messages")
+        if not isinstance(items, list):
+            return []
+        for item in items[-_MAX_MESSAGES:]:
             if not isinstance(item, dict):
                 continue
             role = item.get("role")
@@ -101,12 +107,6 @@ class ZedAdapter(Adapter):
 
     def set_title(self, session: Session, title: str) -> None:
         path = Path(session.meta["file"])
-        data = json.loads(path.read_text("utf-8"))
-        # Zed's auto-title field is "summary"; some legacy builds use "title".
-        if "summary" in data:
-            data["summary"] = title
-        else:
-            data["title"] = title
-        tmp = path.with_suffix(path.suffix + ".rename.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
-        tmp.replace(path)
+        util.update_json_title(
+            path, title, prefer_summary=True, version=session.meta.get("version"),
+        )

@@ -6,14 +6,15 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from contextlib import nullcontext, redirect_stdout
 
 from . import __version__, service, util
 from . import config as config_mod
-from .adapters import all_adapters, get_adapters
+from .adapters import all_adapters, get_adapters, is_available
 from .engine import Engine
 from .namers import NAMER_NAMES, get_namer
-from .state import StateStore
+from .state import InvalidStateError, StateStore
 
 
 # --------------------------------------------------------------------------- #
@@ -144,8 +145,9 @@ def _no_adapters(cfg: config_mod.Config, args) -> int:
 # commands
 # --------------------------------------------------------------------------- #
 def cmd_run(args) -> int:
-    config_mod.ensure_default()
-    cfg = _apply_overrides(config_mod.load(), args)
+    if not args.dry_run:
+        config_mod.ensure_default()
+    cfg = _apply_overrides(config_mod.load(preview=args.dry_run, strict=True), args)
     util.set_verbose(args.verbose)
     if getattr(args, "limit", None) is not None:
         cfg.batch_size = args.limit  # also caps the daemon's per-pass work
@@ -185,7 +187,7 @@ def cmd_run(args) -> int:
             include_historical=include_historical,
         )
         util.log(f"done — renamed {renamed} of {total} candidate(s)")
-        return 0
+        return int(engine.last_pass_failed)
     try:
         engine.run_forever()
     except KeyboardInterrupt:
@@ -194,14 +196,20 @@ def cmd_run(args) -> int:
 
 
 def cmd_list(args) -> int:
-    cfg = _apply_overrides(config_mod.load(), args)
+    cfg = _apply_overrides(config_mod.load(preview=True, strict=True), args)
     util.set_verbose(args.verbose)
     with _discovery_diagnostics(args):
         adapters, namer, state, engine = _build(cfg)
     if not adapters:
         return _no_adapters(cfg, args)
 
-    plans, _, _ = engine.plan()
+    with _discovery_diagnostics(args):
+        plans, alive, healthy = engine.plan(limit=args.limit)
+    if not alive and not healthy and not any(
+        getattr(adapter, "discovery_offline", False) for adapter in adapters
+    ):
+        util.log("list failed for all tools", level="error")
+        return 1
     if getattr(args, "json", False):
         now = util.now()
         out = [
@@ -217,19 +225,21 @@ def cmd_list(args) -> int:
             }
             for _a, p in plans
         ]
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, indent=2))
         return 0
+    counts = Counter(tool for tool, _sid in alive)
     by_tool: dict[str, list] = {}
     for adapter, plan in plans:
-        by_tool.setdefault(adapter.label, []).append(plan)
+        by_tool.setdefault(adapter.name, []).append(plan)
 
     now = util.now()
     would_rename = 0
     print()
-    for label, group in by_tool.items():
-        group.sort(key=lambda p: p.session.last_active, reverse=True)
-        print(bold(label))
-        for plan in group[: args.limit]:
+    for adapter in adapters:
+        if not counts[adapter.name]:
+            continue
+        print(bold(adapter.label))
+        for plan in by_tool.get(adapter.name, []):
             s = plan.session
             idle = util.fmt_dur(s.idle_seconds(now))
             cur = trunc(s.title or "—", 36)
@@ -241,8 +251,8 @@ def cmd_list(args) -> int:
             else:
                 right = dim("· " + plan.reason)
             print(f"  {idle:>6}  {cur:<36}  {right}")
-        if len(group) > args.limit:
-            print(dim(f"  … and {len(group) - args.limit} more"))
+        if counts[adapter.name] > args.limit:
+            print(dim(f"  … and {counts[adapter.name] - args.limit} more"))
         print()
 
     print(
@@ -259,23 +269,9 @@ def cmd_status(args) -> int:
     cfg = config_mod.load()
     cp = util.config_path()
     sp = util.state_path()
-    tracked = 0
-    baseline_ts: float | None = None
-    if sp.exists():
-        try:
-            data = json.loads(sp.read_text("utf-8"))
-            for k, v in data.items():
-                if k == "_meta" and isinstance(v, dict):
-                    raw = v.get("baseline_ts")
-                    if raw is not None:
-                        try:
-                            baseline_ts = float(raw)
-                        except (TypeError, ValueError):
-                            pass
-                elif isinstance(v, dict):
-                    tracked += len(v)
-        except (json.JSONDecodeError, OSError):
-            pass
+    state = StateStore(sp)
+    tracked = state.tracked_count()
+    baseline_ts = state.baseline()
     resolved = get_namer(cfg).name
     enabled = set(cfg.tools)
 
@@ -301,13 +297,13 @@ def cmd_status(args) -> int:
                 {
                     "name": adapter.name,
                     "label": adapter.label,
-                    "available": adapter.available(),
+                    "available": is_available(adapter),
                     "enabled": adapter.name in enabled,
                 }
                 for adapter in all_adapters()
             ],
         }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, indent=2))
         return 0
 
     print(bold(f"rename {__version__}"))
@@ -324,7 +320,7 @@ def cmd_status(args) -> int:
 
     print(bold("  tools:"))
     for adapter in all_adapters():
-        avail = green("found") if adapter.available() else dim("not found")
+        avail = green("found") if is_available(adapter) else dim("not found")
         suffix = "" if adapter.name in enabled else dim("  [disabled in config]")
         print(f"    {adapter.label:<13} {avail}{suffix}")
     return 0
@@ -341,7 +337,7 @@ def cmd_config(args) -> int:
 
 
 def cmd_install(args) -> int:
-    config_mod.ensure_default()
+    config_mod.load(config_mod.ensure_default(), strict=True)
     return service.install()
 
 
@@ -349,7 +345,7 @@ def cmd_uninstall(args) -> int:
     return service.uninstall()
 
 
-def _nonnegative_int(value: str) -> int:
+def _nonnegative_int(value: str, *, zero_means_unlimited: bool = False) -> int:
     """argparse type for counts and lookbacks: a negative value is a usage error.
 
     ``--limit -1`` used to slice all but the last row, and ``--days -1`` put the
@@ -360,8 +356,31 @@ def _nonnegative_int(value: str) -> int:
     except ValueError:
         raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from None
     if number < 0:
+        if zero_means_unlimited:
+            raise argparse.ArgumentTypeError(
+                f"--limit must be 0 (unlimited) or a positive integer, got {number}"
+            )
         raise argparse.ArgumentTypeError("must be 0 or greater")
+    if number > config_mod.MAX_COUNT:
+        raise argparse.ArgumentTypeError("value too large")
     return number
+
+
+def _batch_limit(value: str) -> int:
+    return _nonnegative_int(value, zero_means_unlimited=True)
+
+
+def _positive_int(value: str) -> int:
+    number = _nonnegative_int(value)
+    if not number:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def _nonblank(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be blank")
+    return value
 
 
 def _highlight(text: str, query: str) -> str:
@@ -412,6 +431,17 @@ def _content_hit(adapter, session, q: str) -> str | None:
     return None
 
 
+def _discover_sessions(adapter, since: float):
+    sessions = adapter.discover(since)
+    if (
+        not sessions
+        and getattr(adapter, "discovery_incomplete", False)
+        and not getattr(adapter, "discovery_offline", False)
+    ):
+        raise RuntimeError("incomplete discovery")
+    return sessions
+
+
 def cmd_search(args) -> int:
     cfg = _apply_overrides(config_mod.load(), args)
     util.set_verbose(args.verbose)
@@ -427,7 +457,7 @@ def cmd_search(args) -> int:
     failed: list[str] = []
     for adapter in adapters:
         try:
-            sessions = adapter.discover(since)
+            sessions = _discover_sessions(adapter, since)
         except Exception as exc:
             failed.append(adapter.name)
             util.log(f"{adapter.name}: search failed: {exc}", level="warn")
@@ -462,7 +492,7 @@ def cmd_search(args) -> int:
             }
             for _la, _label, s, snippet in hits[: args.limit]
         ]
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, indent=2))
         return 0
 
     if not hits:
@@ -507,7 +537,7 @@ def cmd_stats(args) -> int:
     oldest: tuple[float, str] | None = None
     for adapter in adapters:
         try:
-            sessions = adapter.discover(since)
+            sessions = _discover_sessions(adapter, since)
         except Exception as exc:
             util.log(f"{adapter.name}: stats failed: {exc}", level="warn")
             failures.append((adapter.label, str(exc)))
@@ -550,7 +580,6 @@ def cmd_stats(args) -> int:
                     "total": total,
                     "oldest_active_seconds": round(now - oldest[0]) if oldest else None,
                 },
-                ensure_ascii=False,
                 indent=2,
             )
         )
@@ -594,27 +623,14 @@ def _add_common(sp: argparse.ArgumentParser) -> None:
         help="limit to specific tool(s); repeatable",
     )
     sp.add_argument("--namer", choices=NAMER_NAMES, help="override the namer")
-    sp.add_argument("--idle", type=int, metavar="SEC", help="idle threshold (seconds)")
+    sp.add_argument("--idle", type=_nonnegative_int, metavar="SEC", help="idle threshold (seconds)")
     sp.add_argument(
         "--max-age-days",
         dest="max_age_days",
-        type=int,
+        type=_nonnegative_int,
         help="only consider sessions active within N days",
     )
     sp.add_argument("-v", "--verbose", action="store_true", help="verbose logging")
-
-
-def _non_negative_int(value: str) -> int:
-    """Parse a non-negative integer CLI option, rejecting negative values."""
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
-    if parsed < 0:
-        raise argparse.ArgumentTypeError(
-            f"--limit must be 0 (unlimited) or a positive integer, got {parsed}"
-        )
-    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -634,9 +650,11 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("run", help="run the renamer (daemon by default)")
     _add_common(pr)
     pr.add_argument("--once", action="store_true", help="single pass, then exit")
-    pr.add_argument("--interval", type=int, metavar="SEC", help="seconds between passes")
     pr.add_argument(
-        "--limit", type=_non_negative_int, metavar="N", help="max sessions to rename per pass"
+        "--interval", type=_positive_int, metavar="SEC", help="seconds between passes"
+    )
+    pr.add_argument(
+        "--limit", type=_batch_limit, metavar="N", help="max sessions to rename per pass"
     )
     pr.add_argument("--dry-run", action="store_true", help="log changes without writing")
     pr.add_argument(
@@ -651,7 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     po = sub.add_parser("once", help="single pass, then exit (alias for `run --once`)")
     _add_common(po)
-    po.add_argument("--limit", type=_non_negative_int, metavar="N", help="max sessions to rename")
+    po.add_argument("--limit", type=_batch_limit, metavar="N", help="max sessions to rename")
     po.add_argument("--dry-run", action="store_true", help="log changes without writing")
     po.add_argument(
         "--all",
@@ -665,6 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     po.add_argument(
         "--session",
+        type=_nonblank,
         action="append",
         metavar="ID",
         help="rename only sessions with these ids (repeatable); bypasses idle and "
@@ -674,14 +693,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     pl = sub.add_parser("list", help="preview sessions and the titles rename would set")
     _add_common(pl)
-    pl.add_argument("--limit", type=int, default=40, help="max rows per tool")
+    pl.add_argument("--limit", type=_nonnegative_int, default=40, help="max rows per tool")
     pl.add_argument("--json", action="store_true", help="output JSON instead of a table")
     pl.set_defaults(func=cmd_list, dry_run=True)
 
     psr = sub.add_parser(
         "search", help="find sessions across all tools by title (or --content)"
     )
-    psr.add_argument("query", help="text to search for")
+    psr.add_argument("query", type=_nonblank, help="text to search for")
     psr.add_argument(
         "--content", action="store_true", help="also search message text (slower)"
     )
@@ -769,7 +788,16 @@ def main(argv: list[str] | None = None) -> int:
     for attr, default in _DEFAULTS.items():
         if not hasattr(args, attr):
             setattr(args, attr, default)
-    return args.func(args) or 0
+    util.set_verbose(args.verbose)
+    try:
+        return args.func(args) or 0
+    except (OSError, UnicodeError, InvalidStateError) as exc:
+        util.log(f"{args.cmd} failed: {exc}", level="error")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        util.set_verbose(False)
 
 
 if __name__ == "__main__":

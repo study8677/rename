@@ -25,9 +25,10 @@ Each file is a self-contained session record roughly shaped like:
 
 from __future__ import annotations
 
-import json
+import stat
 from pathlib import Path
 
+from .. import util
 from ..models import Message, Session
 from .base import Adapter
 
@@ -49,22 +50,25 @@ class ContinueAdapter(Adapter):
         return _sessions_dir() is not None
 
     def discover(self, since: float) -> list[Session]:
+        self.discovery_incomplete = False
         root = _sessions_dir()
         if not root:
             return []
         sessions: list[Session] = []
-        for path in root.glob("*.json"):
-            try:
-                data = json.loads(path.read_text("utf-8"))
-            except (OSError, json.JSONDecodeError):
+        for path, info in self._entries(root, ".json"):
+            if not stat.S_ISREG(info.st_mode):
                 continue
+            last_active = info.st_mtime
             try:
-                last_active = path.stat().st_mtime
-            except OSError:
+                data = util.json_object(util.read_regular(path).decode("utf-8"), unique_keys=True)
+            except (OSError, ValueError, RecursionError) as exc:
+                self.discovery_warning(exc)
                 continue
             if last_active < since:
                 continue
-            sid = str(data.get("sessionId") or path.stem)
+            sid = data.get("sessionId")
+            if not isinstance(sid, str) or not sid:
+                sid = path.stem
             title = data.get("title")
             cwd = data.get("workspaceDirectory") or data.get("workspace")
             sessions.append(
@@ -74,21 +78,22 @@ class ContinueAdapter(Adapter):
                     title=title if isinstance(title, str) and title.strip() else None,
                     last_active=last_active,
                     cwd=cwd if isinstance(cwd, str) else None,
-                    meta={"file": str(path)},
+                    meta={"file": str(path), "version": info},
                 )
             )
         return sessions
 
     def read_transcript(self, session: Session) -> list[Message]:
         path = Path(session.meta.get("file") or "")
-        if not path.exists():
-            return []
         try:
-            data = json.loads(path.read_text("utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = util.json_object(util.read_regular(path).decode("utf-8"), unique_keys=True)
+        except (OSError, ValueError, RecursionError):
             return []
         out: list[Message] = []
-        for item in (data.get("history") or [])[-_MAX_MESSAGES:]:
+        items = data.get("history")
+        if not isinstance(items, list):
+            return []
+        for item in items[-_MAX_MESSAGES:]:
             msg = item.get("message") if isinstance(item, dict) else None
             if not isinstance(msg, dict):
                 continue
@@ -101,9 +106,4 @@ class ContinueAdapter(Adapter):
 
     def set_title(self, session: Session, title: str) -> None:
         path = Path(session.meta["file"])
-        data = json.loads(path.read_text("utf-8"))
-        data["title"] = title
-        # Atomic-ish write: same dir, then replace.
-        tmp = path.with_suffix(path.suffix + ".rename.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
-        tmp.replace(path)
+        util.update_json_title(path, title, version=session.meta.get("version"))

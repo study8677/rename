@@ -7,6 +7,7 @@ import base64
 import json
 import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
@@ -77,42 +78,41 @@ def test_claude_adapter_roundtrip(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 def test_codex_adapter_roundtrip(tmp_path, monkeypatch):
     db = tmp_path / "state_5.sqlite"
-    con = sqlite3.connect(db)
-    con.execute(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
-        "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
-    )
-    tid = "019e0000-0000-7000-8000-000000000000"
-    rollout = tmp_path / "rollout.jsonl"
-    _write_jsonl(
-        rollout,
-        [
-            {"type": "session_meta", "payload": {"id": tid}},
-            {
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "Refactor the auth module"}],
+    with closing(sqlite3.connect(db)) as con:
+        con.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
+            "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
+        )
+        tid = "019e0000-0000-7000-8000-000000000000"
+        rollout = tmp_path / "rollout.jsonl"
+        _write_jsonl(
+            rollout,
+            [
+                {"type": "session_meta", "payload": {"id": tid}},
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Refactor the auth module"}],
+                    },
                 },
-            },
-            {
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Done"}],
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done"}],
+                    },
                 },
-            },
-        ],
-    )
-    now_ms = int(time.time() * 1000)
-    con.execute(
-        "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
-        (tid, "Old title", str(rollout), now_ms, "/proj", 0, "Refactor the auth module"),
-    )
-    con.commit()
-    con.close()
+            ],
+        )
+        now_ms = int(time.time() * 1000)
+        con.execute(
+            "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
+            (tid, "Old title", str(rollout), now_ms, "/proj", 0, "Refactor the auth module"),
+        )
+        con.commit()
     monkeypatch.setattr(codex, "_find_state_db", lambda: db)
     adapter = codex.CodexAdapter()
 
@@ -126,16 +126,15 @@ def test_codex_adapter_roundtrip(tmp_path, monkeypatch):
     assert msgs[0].text == "Refactor the auth module"
 
     adapter.set_title(s, "Auth refactor")
-    con = sqlite3.connect(db)
-    got = con.execute("SELECT title FROM threads WHERE id=?", (tid,)).fetchone()[0]
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        got = con.execute("SELECT title FROM threads WHERE id=?", (tid,)).fetchone()[0]
     assert got == "Auth refactor"
 
 
 def test_codex_prefers_indexed_title_and_uses_native_rename(tmp_path, monkeypatch):
     db = tmp_path / "state_5.sqlite"
     session_id = "019e0000-0000-7000-8000-000000000000"
-    with sqlite3.connect(db) as con:
+    with closing(sqlite3.connect(db)) as con, con:
         con.execute(
             "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
             "updated_at_ms INTEGER)"
@@ -206,7 +205,11 @@ for raw in sys.stdin:
             home = "/tmp/other-codex-home"
         print(json.dumps({"id": rid, "result": {"codexHome": home}}), flush=True)
     elif method == "thread/name/set":
-        if mode == "rpc_error":
+        if mode == "disconnect":
+            break
+        if mode == "bad_result":
+            print(json.dumps({"id": rid, "result": []}), flush=True)
+        elif mode == "rpc_error":
             print(json.dumps({"id": rid, "error": {"message": "thread not found"}}), flush=True)
         else:
             p = msg["params"]
@@ -241,21 +244,29 @@ for raw in sys.stdin:
     with pytest.raises(RuntimeError, match="thread not found"):
         codex._set_indexed_title("/fake/codex", root, "tid-1", "Should Fail")
 
+    for mode, error in (("disconnect", "disconnected"), ("bad_result", "invalid Codex")):
+        monkeypatch.setenv("FAKE_MODE", mode)
+        with pytest.raises(RuntimeError, match=error):
+            codex._set_indexed_title("/fake/codex", root, "tid-1", "Should Fail")
+    monkeypatch.setattr(codex, "_RPC_TIMEOUT", 0)
+    with pytest.raises(RuntimeError, match="did not respond"):
+        codex._set_indexed_title("/fake/codex", root, "tid-1", "Timeout")
+    assert codex._indexed_titles(root / "session_index.jsonl") == {"tid-1": "Persisted Title"}
+
 
 def test_codex_skips_archived(tmp_path, monkeypatch):
     db = tmp_path / "state_5.sqlite"
-    con = sqlite3.connect(db)
-    con.execute(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
-        "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
-    )
-    now_ms = int(time.time() * 1000)
-    con.execute(
-        "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
-        ("a", "T", "", now_ms, "/p", 1, "x"),  # archived
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
+            "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
+        )
+        now_ms = int(time.time() * 1000)
+        con.execute(
+            "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
+            ("a", "T", "", now_ms, "/p", 1, "x"),  # archived
+        )
+        con.commit()
     monkeypatch.setattr(codex, "_find_state_db", lambda: db)
     assert codex.CodexAdapter().discover(0) == []
 
@@ -265,38 +276,38 @@ def test_codex_skips_archived(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 def test_cursor_adapter_roundtrip(tmp_path, monkeypatch):
     db = tmp_path / "state.vscdb"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
-    con.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
-    cid = "comp-1"
-    now_ms = int(time.time() * 1000)
-    headers = {"allComposers": [{"composerId": cid, "name": "Old Name", "lastUpdatedAt": now_ms}]}
-    con.execute(
-        "INSERT INTO ItemTable VALUES (?,?)",
-        ("composer.composerHeaders", json.dumps(headers)),
-    )
-    composer_data = {
-        "composerId": cid,
-        "name": "Old Name",
-        "fullConversationHeadersOnly": [
-            {"bubbleId": "b1", "type": 1},
-            {"bubbleId": "b2", "type": 2},
-        ],
-    }
-    con.execute(
-        "INSERT INTO cursorDiskKV VALUES (?,?)",
-        (f"composerData:{cid}", json.dumps(composer_data)),
-    )
-    con.execute(
-        "INSERT INTO cursorDiskKV VALUES (?,?)",
-        (f"bubbleId:{cid}:b1", json.dumps({"type": 1, "text": "Optimize the SQL query"})),
-    )
-    con.execute(
-        "INSERT INTO cursorDiskKV VALUES (?,?)",
-        (f"bubbleId:{cid}:b2", json.dumps({"type": 2, "text": "Sure"})),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+        con.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+        cid = "comp-1"
+        now_ms = int(time.time() * 1000)
+        header = {"composerId": cid, "name": "Old Name", "lastUpdatedAt": now_ms}
+        headers = {"allComposers": [header]}
+        con.execute(
+            "INSERT INTO ItemTable VALUES (?,?)",
+            ("composer.composerHeaders", json.dumps(headers)),
+        )
+        composer_data = {
+            "composerId": cid,
+            "name": "Old Name",
+            "fullConversationHeadersOnly": [
+                {"bubbleId": "b1", "type": 1},
+                {"bubbleId": "b2", "type": 2},
+            ],
+        }
+        con.execute(
+            "INSERT INTO cursorDiskKV VALUES (?,?)",
+            (f"composerData:{cid}", json.dumps(composer_data)),
+        )
+        con.execute(
+            "INSERT INTO cursorDiskKV VALUES (?,?)",
+            (f"bubbleId:{cid}:b1", json.dumps({"type": 1, "text": "Optimize the SQL query"})),
+        )
+        con.execute(
+            "INSERT INTO cursorDiskKV VALUES (?,?)",
+            (f"bubbleId:{cid}:b2", json.dumps({"type": 2, "text": "Sure"})),
+        )
+        con.commit()
     monkeypatch.setattr(cursor, "_vscdb", lambda: db)
     adapter = cursor.CursorAdapter()
 
@@ -310,14 +321,13 @@ def test_cursor_adapter_roundtrip(tmp_path, monkeypatch):
     assert msgs[1].role == "assistant"
 
     adapter.set_title(s, "SQL optimization")
-    con = sqlite3.connect(db)
-    hraw = con.execute(
-        "SELECT value FROM ItemTable WHERE key='composer.composerHeaders'"
-    ).fetchone()[0]
-    craw = con.execute(
-        "SELECT value FROM cursorDiskKV WHERE key=?", (f"composerData:{cid}",)
-    ).fetchone()[0]
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        hraw = con.execute(
+            "SELECT value FROM ItemTable WHERE key='composer.composerHeaders'"
+        ).fetchone()[0]
+        craw = con.execute(
+            "SELECT value FROM cursorDiskKV WHERE key=?", (f"composerData:{cid}",)
+        ).fetchone()[0]
     assert json.loads(hraw)["allComposers"][0]["name"] == "SQL optimization"
     assert json.loads(craw)["name"] == "SQL optimization"
 
@@ -325,32 +335,31 @@ def test_cursor_adapter_roundtrip(tmp_path, monkeypatch):
 def _cursor_db_with_headers(tmp_path, cid, composer_data_value):
     """Build a Cursor DB with a header row and an optional composerData row."""
     db = tmp_path / "state.vscdb"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
-    con.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
-    headers = {
-        "allComposers": [
-            {"composerId": cid, "name": "Old", "lastUpdatedAt": int(time.time() * 1000)}
-        ]
-    }
-    con.execute(
-        "INSERT INTO ItemTable VALUES (?,?)", ("composer.composerHeaders", json.dumps(headers))
-    )
-    if composer_data_value is not None:
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+        con.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+        headers = {
+            "allComposers": [
+                {"composerId": cid, "name": "Old", "lastUpdatedAt": int(time.time() * 1000)}
+            ]
+        }
         con.execute(
-            "INSERT INTO cursorDiskKV VALUES (?,?)", (f"composerData:{cid}", composer_data_value)
+            "INSERT INTO ItemTable VALUES (?,?)", ("composer.composerHeaders", json.dumps(headers))
         )
-    con.commit()
-    con.close()
+        if composer_data_value is not None:
+            con.execute(
+                "INSERT INTO cursorDiskKV VALUES (?,?)",
+                (f"composerData:{cid}", composer_data_value)
+            )
+        con.commit()
     return db
 
 
 def _header_name(db, cid):
-    con = sqlite3.connect(db)
-    raw = con.execute(
-        "SELECT value FROM ItemTable WHERE key='composer.composerHeaders'"
-    ).fetchone()[0]
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        raw = con.execute(
+            "SELECT value FROM ItemTable WHERE key='composer.composerHeaders'"
+        ).fetchone()[0]
     return json.loads(raw)["allComposers"][0]["name"]
 
 
@@ -426,14 +435,13 @@ def _ag_make_envelope(entries: list[tuple[str, bytes]]) -> str:
 
 def _ag_make_db(tmp_path, entries):
     db = tmp_path / "state.vscdb"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
-    con.execute(
-        "INSERT INTO ItemTable VALUES (?,?)",
-        ("antigravityUnifiedStateSync.trajectorySummaries", _ag_make_envelope(entries)),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+        con.execute(
+            "INSERT INTO ItemTable VALUES (?,?)",
+            ("antigravityUnifiedStateSync.trajectorySummaries", _ag_make_envelope(entries)),
+        )
+        con.commit()
     return db
 
 
@@ -540,14 +548,13 @@ def test_antigravity_unavailable_when_no_db(tmp_path, monkeypatch):
 
 def test_antigravity_survives_malformed_envelope(tmp_path, monkeypatch):
     db = tmp_path / "state.vscdb"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
-    con.execute(
-        "INSERT INTO ItemTable VALUES (?,?)",
-        ("antigravityUnifiedStateSync.trajectorySummaries", "not-base64-at-all!!!"),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+        con.execute(
+            "INSERT INTO ItemTable VALUES (?,?)",
+            ("antigravityUnifiedStateSync.trajectorySummaries", "not-base64-at-all!!!"),
+        )
+        con.commit()
     monkeypatch.setattr(antigravity, "_state_vscdb", lambda: db)
     assert antigravity.AntigravityAdapter().discover(0) == []
 
@@ -943,18 +950,17 @@ def test_claude_skips_corrupt_lines(tmp_path, monkeypatch):
 
 def test_codex_read_transcript_falls_back_when_rollout_missing(tmp_path, monkeypatch):
     db = tmp_path / "state_5.sqlite"
-    con = sqlite3.connect(db)
-    con.execute(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
-        "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
-    )
-    now_ms = int(time.time() * 1000)
-    con.execute(
-        "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
-        ("t1", "Title", "/no/such/rollout.jsonl", now_ms, "/p", 0, "The original request"),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, "
+            "updated_at_ms INTEGER, cwd TEXT, archived INTEGER, first_user_message TEXT)"
+        )
+        now_ms = int(time.time() * 1000)
+        con.execute(
+            "INSERT INTO threads VALUES (?,?,?,?,?,?,?)",
+            ("t1", "Title", "/no/such/rollout.jsonl", now_ms, "/p", 0, "The original request"),
+        )
+        con.commit()
     monkeypatch.setattr(codex, "_find_state_db", lambda: db)
     adapter = codex.CodexAdapter()
     s = adapter.discover(0)[0]
@@ -965,14 +971,41 @@ def test_codex_read_transcript_falls_back_when_rollout_missing(tmp_path, monkeyp
 
 def test_cursor_discover_survives_corrupt_headers(tmp_path, monkeypatch):
     db = tmp_path / "state.vscdb"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
-    con.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
-    con.execute(
-        "INSERT INTO ItemTable VALUES (?,?)",
-        ("composer.composerHeaders", "{this is not valid json"),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+        con.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+        con.execute(
+            "INSERT INTO ItemTable VALUES (?,?)",
+            ("composer.composerHeaders", "{this is not valid json"),
+        )
+        con.commit()
     monkeypatch.setattr(cursor, "_vscdb", lambda: db)
     assert cursor.CursorAdapter().discover(0) == []  # no crash, just empty
+
+
+@pytest.mark.parametrize("pipe_error", [OSError, ValueError])
+def test_codex_closed_pipes_join_reader_before_context_exit(tmp_path, monkeypatch, pipe_error):
+    import errno
+    from unittest.mock import MagicMock, Mock
+
+    events = []
+    server = MagicMock()
+    server.stdout.__iter__.side_effect = pipe_error("closed")
+    server.stdin.close.side_effect = OSError(errno.EINVAL, "closed")
+    server.wait.side_effect = lambda **kw: events.append("wait")
+    server.__enter__.return_value = server
+    server.__exit__.side_effect = lambda *args: events.append("exit")
+    monkeypatch.setattr(codex.subprocess, "Popen", Mock(return_value=server))
+    real_thread = codex.threading.Thread
+
+    class Reader(real_thread):
+        def join(self, timeout=None):
+            assert timeout == 1
+            super().join(timeout=timeout)
+            assert not self.is_alive()
+            events.append("join")
+
+    monkeypatch.setattr(codex.threading, "Thread", Reader)
+    with pytest.raises(RuntimeError, match="disconnected"):
+        codex._set_indexed_title("codex", tmp_path, "thread", "title")
+    assert events == ["wait", "join", "exit"]

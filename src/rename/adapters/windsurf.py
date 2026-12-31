@@ -15,8 +15,8 @@ import os
 import sqlite3
 from pathlib import Path
 
-from . import cursor as cursor_mod
-from .base import Adapter
+from ..models import Message, Session
+from .cursor import CursorAdapter
 
 
 def _vscdb() -> Path | None:
@@ -29,51 +29,23 @@ def _vscdb() -> Path | None:
     if appdata:
         candidates.append(Path(appdata) / "Windsurf/User/globalStorage/state.vscdb")
     for c in candidates:
-        if c.exists():
+        if c.is_file():
             return c
     return None
 
 
-class WindsurfAdapter(Adapter):
+class WindsurfAdapter(CursorAdapter):
     name = "windsurf"
     label = "Windsurf"
 
-    def available(self) -> bool:
-        return _vscdb() is not None
+    def _database(self) -> Path | None:
+        return _vscdb()
 
-    def discover(self, since):
-        db = _vscdb()
-        if not db:
-            return []
-        # Monkey-patch the Cursor lookup just for this call so we reuse all
-        # of Cursor's discovery logic without forking it.
-        orig = cursor_mod._vscdb
-        cursor_mod._vscdb = lambda: db
+    def read_transcript(self, session: Session) -> list[Message]:
         try:
-            sessions = cursor_mod.CursorAdapter().discover(since)
-        except (sqlite3.Error, OSError, ValueError):
-            sessions = []
-        finally:
-            cursor_mod._vscdb = orig
-        # Re-tag the sessions so they're attributed to Windsurf, not Cursor.
-        for s in sessions:
-            s.tool = self.name
-        return sessions
-
-    def read_transcript(self, session):
-        orig = cursor_mod._vscdb
-        cursor_mod._vscdb = lambda: Path(session.meta.get("db", ""))
-        try:
-            return cursor_mod.CursorAdapter().read_transcript(session)
-        except (sqlite3.Error, OSError, ValueError):
-            return []
-        finally:
-            cursor_mod._vscdb = orig
-
-    def set_title(self, session, title):
-        orig = cursor_mod._vscdb
-        cursor_mod._vscdb = lambda: Path(session.meta.get("db", ""))
-        try:
-            return cursor_mod.CursorAdapter().set_title(session, title)
-        finally:
-            cursor_mod._vscdb = orig
+            return super().read_transcript(session)
+        except sqlite3.OperationalError as exc:
+            # Some versions have composer headers but no Cursor transcript table.
+            if str(exc) == "no such table: cursorDiskKV":
+                return []
+            raise

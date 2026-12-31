@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from rename import adapters, cli
+from rename.adapters import antigravity
 from rename.config import Config
 from rename.models import Message, RenamePlan, Session
 
@@ -351,8 +352,8 @@ def test_stats_successful_empty_history_is_not_an_error(capsys, monkeypatch):
 
 def _stub_list(monkeypatch, plans, now):
     adapter = FakeAdapter([])
-    engine = SimpleNamespace(plan=lambda: ([(adapter, p) for p in plans], None, None))
-    monkeypatch.setattr(cli.config_mod, "load", lambda path=None: Config())
+    engine = SimpleNamespace(plan=lambda **kw: ([(adapter, p) for p in plans], set(), {"fake"}))
+    monkeypatch.setattr(cli.config_mod, "load", lambda **kw: Config())
     monkeypatch.setattr(cli, "_build", lambda cfg: ([adapter], None, None, engine))
     monkeypatch.setattr(cli.util, "now", lambda: now)
 
@@ -623,7 +624,7 @@ def test_search_terminal_output_highlights_49_and_50_char_matches(capsys, monkey
 @pytest.mark.parametrize("command", [["list"], ["search", "deploy"], ["stats"]])
 @pytest.mark.parametrize("verbose", [False, True])
 def test_no_adapters_json_diagnostic(capsys, monkeypatch, tmp_path, command, verbose):
-    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(namer="heuristic"))
+    monkeypatch.setattr(cli.config_mod, "load", lambda **kw: Config(namer="heuristic"))
     monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
 
     def unavailable(cfg):
@@ -647,7 +648,7 @@ def test_no_adapters_json_diagnostic(capsys, monkeypatch, tmp_path, command, ver
 
 @pytest.mark.parametrize("command", [["list"], ["search", "deploy"], ["stats"]])
 def test_no_adapters_text_diagnostic(capsys, monkeypatch, tmp_path, command):
-    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(namer="heuristic"))
+    monkeypatch.setattr(cli.config_mod, "load", lambda **kw: Config(namer="heuristic"))
     monkeypatch.setattr(cli.util, "state_path", lambda: tmp_path / "state.json")
     monkeypatch.setattr(cli, "get_adapters", lambda cfg: [])
     assert cli.main([*command, "--tool", "aider"]) == 1
@@ -670,3 +671,305 @@ def test_empty_success_json_search_and_stats(capsys, monkeypatch, tmp_path):
         "sessions": 0, "untitled": 0, "stale": 0, "renamed": 0
     }
     assert streams.err == ""
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", "--interval", "0"], ["run", "--interval", "-2"], ["once", "--idle", "-1"],
+    ["list", "--max-age-days", "-1"], ["list", "--limit", "-1"],
+    ["list", "--json", "--limit", "-1"], ["list", "--limit", "2147483648"],
+    ["once", "--session", "  "], ["search", ""], ["stats", "--days", "-1"],
+    ["stats", "--days", "invalid"], ["search", "q", "--days", "99999999999999999999"],
+])
+def test_invalid_options_are_usage_errors(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
+    assert "error" in capsys.readouterr().err
+    assert not cli.util.config_path().exists()
+
+
+def test_cli_status_config_and_service_dispatch(monkeypatch, capsys):
+    assert cli.main([]) == 0 and "usage:" in capsys.readouterr().out
+    monkeypatch.setattr(cli.service, "status_line", lambda: "daemon: offline")
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    assert cli.main(["status"]) == 0
+    assert "using defaults" in capsys.readouterr().out
+    assert cli.main(["config", "--path"]) == 0
+    assert capsys.readouterr().out.strip() == str(cli.util.config_path())
+    assert cli.main(["config"]) == 0
+    assert "poll_seconds" in capsys.readouterr().out
+    state = cli.util.state_path()
+    state.parent.mkdir(parents=True)
+    state.write_text('{"_meta":{"baseline_ts":"nan"},"zed":{"a":{},"invalid":1}}')
+    assert cli.main(["status", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["baseline_ts"] is None and data["tracked"] == 1
+    assert data["daemon"]["status_line"] == "daemon: offline"
+    assert data["config_exists"] and data["namer_resolved"] == "heuristic"
+    assert all(not tool["available"] for tool in data["tools"])
+    state.write_bytes(b"\xff")
+    assert cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["tracked"] == 0
+    monkeypatch.setattr(cli.service, "install", lambda: 1)
+    monkeypatch.setattr(cli.service, "uninstall", lambda: 0)
+    assert cli.main(["install"]) == 1 and cli.main(["uninstall"]) == 0
+    cli.util.config_path().write_bytes(b"\xff")
+    assert cli.main(["config"]) == 1 and "failed" in capsys.readouterr().err
+
+
+def test_json_namer_diagnostics_and_terminal_list(monkeypatch, capsys):
+    now = 1_700_000_000
+    monkeypatch.setattr(cli.util, "now", lambda: now)
+    sessions = [
+        Session("fake", "active", "active", now),
+        Session("fake", "idle", "Old", now - 600),
+        Session("fake", "thin", None, now - 700),
+    ]
+    tool = FakeAdapter(sessions, {"idle": [Message("user", "fix broken migration")]})
+    monkeypatch.setattr(cli, "get_adapters", lambda _: [tool])
+
+    def generate(*args, **kwargs):
+        cli.util.log("provider diagnostic", level="debug")
+        return "New title"
+
+    monkeypatch.setattr(cli, "get_namer", lambda _: SimpleNamespace(name="mock", generate=generate))
+    assert cli.main(["list", "--json", "-v"]) == 0
+    streams = capsys.readouterr()
+    assert "provider diagnostic" in streams.err
+    assert json.loads(streams.out)[1]["proposed_title"] == "New title"
+    assert cli.main(["list", "--limit", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "active" in out and "New title" in out and "1 more" in out
+    assert cli.main(["list"]) == 0
+    assert "no substantive" in capsys.readouterr().out
+    assert not cli.util.state_path().exists()
+
+
+def test_corrupt_database_cli_failure_is_not_an_empty_success(isolated_home, capsys):
+    path = isolated_home / ".codex/state.sqlite"
+    path.parent.mkdir()
+    path.write_bytes(b"corrupt")
+    for cmd in (["list"], ["stats"], ["search", "task"]):
+        assert cli.main([*cmd, "--tool", "codex", "--json", "--verbose"]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == "" and "incomplete discovery" in captured.err
+
+
+def test_targeted_dry_run_apply_and_missing_session(isolated_home, capsys):
+    args = ["once", "--tool", "claude-code", "--namer", "heuristic", "--session", "chat"]
+    assert cli.main([*args, "--dry-run"]) == 1
+    path = isolated_home / ".claude/projects/p/chat.jsonl"
+    path.parent.mkdir(parents=True)
+    original = b'{"type":"last-prompt","lastPrompt":"Fix project import"}'
+    path.write_bytes(original)
+    assert cli.main([*args, "--dry-run"]) == 0
+    assert path.read_bytes() == original
+    assert not cli.util.state_path().exists() and not cli.util.config_path().exists()
+    assert cli.main(args) == 0
+    assert json.loads(path.read_bytes().splitlines()[-1])["aiTitle"] == "Fix project import"
+    assert cli.main([*args[:-1], "unknown"]) == 1
+    assert "not found" in capsys.readouterr().err
+
+
+def test_permission_failure_during_adapter_probe(monkeypatch):
+    class Denied:
+        name = "denied"
+
+        def available(self):
+            raise PermissionError("unreadable directory")
+
+    monkeypatch.setattr(adapters, "_REGISTRY", {"denied": Denied})
+    assert adapters.get_adapters(Config(tools=("unknown", "denied"))) == []
+
+
+def test_foreground_stop_and_one_shot_interrupt(monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    engine = Mock()
+    engine.run_forever.side_effect = KeyboardInterrupt
+    engine.tick.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(cli, "_build", lambda _: ([1], SimpleNamespace(name="mock"), None, engine))
+    assert cli.main(["run", "--interval", "5"]) == 0
+    assert "stopped" in capsys.readouterr().out
+    assert cli.main(["once", "--historical"]) == 130
+    assert "credits" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", [["once"], ["run"], ["run", "--once"]])
+def test_batch_limit_upper_bound(command, capsys):
+    maximum = cli.config_mod.MAX_COUNT
+    parser = cli.build_parser()
+    assert parser.parse_args([*command, "--limit", str(maximum)]).limit == maximum
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args([*command, "--limit", str(maximum + 1)])
+    assert exc.value.code == 2 and "value too large" in capsys.readouterr().err
+
+
+@pytest.fixture
+def offline_desktop():
+    db = antigravity._NATIVE_DB
+    db.parent.mkdir(parents=True)
+    db.touch()
+
+
+@pytest.mark.parametrize("command", [["list"], ["stats"], ["search", "deploy"]])
+@pytest.mark.parametrize("mode", ["alone", "filtered", "mixed"])
+def test_offline_desktop_discovery(offline_desktop, isolated_home, capsys, command, mode):
+    if command[0] == "stats":
+        state = cli.StateStore()
+        state.update("antigravity", "saved", renamed_at=7)
+        state.save()
+    if mode != "alone":
+        chat = isolated_home / ".claude/projects/project/chat.jsonl"
+        chat.parent.mkdir(parents=True)
+        chat.write_bytes(b'{"type":"ai-title","aiTitle":"Deploy fix"}\n')
+    flags = ["--tool", "antigravity"] if mode == "filtered" else []
+    assert cli.main([*command, *flags]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert ("Claude Code" in captured.out) == (mode == "mixed")
+    if command[0] == "stats":
+        assert "Antigravity" in captured.out
+
+    assert cli.main([*command, *flags, "--json"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    data = json.loads(captured.out)
+    if command[0] == "stats":
+        counts = {"antigravity": 0}
+        if mode == "mixed":
+            counts["claude-code"] = 1
+        assert {row["tool"]: row["sessions"] for row in data["tools"]} == counts
+        assert data["total"]["sessions"] == sum(counts.values())
+        assert data["total"]["renamed"] == 1
+    else:
+        expected = [("claude-code", "chat")] if mode == "mixed" else []
+        assert [(row["tool"], row["id"]) for row in data] == expected
+
+
+@pytest.mark.parametrize("store", ["companion", "vscdb", "native"])
+def test_offline_desktop_corrupt_storage(offline_desktop, isolated_home, capsys, store):
+    if store == "companion":
+        antigravity._COMPANION_PB.write_bytes(b"\xff")
+    elif store == "vscdb":
+        db = isolated_home / ".config/Antigravity/User/globalStorage/state.vscdb"
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b"corrupt")
+    else:
+        antigravity._NATIVE_DB.write_bytes(b"corrupt")
+    for command in (["list"], ["stats"], ["search", "deploy"]):
+        assert cli.main([*command, "--tool", "antigravity", "--json"]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "antigravity: incomplete discovery" in captured.err
+
+
+@pytest.mark.parametrize("command", [["list"], ["stats"], ["search", "deploy"]])
+def test_corrupt_companion_warns_alongside_claude(offline_desktop, isolated_home, capsys, command):
+    antigravity._COMPANION_PB.write_bytes(b"\xff")
+    chat = isolated_home / ".claude/projects/project/chat.jsonl"
+    chat.parent.mkdir(parents=True)
+    chat.write_bytes(b'{"type":"ai-title","aiTitle":"Deploy fix"}\n')
+    assert cli.main([*command, "--json"]) == 0
+    captured = capsys.readouterr()
+    assert "antigravity: incomplete discovery" in captured.err
+    data = json.loads(captured.out)
+    rows = data["tools"] if command[0] == "stats" else data
+    assert [row["tool"] for row in rows] == ["claude-code"]
+
+
+def test_once_offline_desktop_preserves_state_and_reports_storage_failure(
+    offline_desktop, isolated_home,
+):
+    state = cli.StateStore()
+    state.update("antigravity", "old", content_sig="protected")
+    state.save()
+    args = ["once", "--namer", "heuristic"]
+    assert cli.main(args) == 0
+    assert cli.main([*args, "--historical"]) == 0
+    path = isolated_home / ".claude/projects/project/chat.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'{"type":"last-prompt","lastPrompt":"Fix project import"}')
+    assert cli.main([*args, "--session", "chat"]) == 0
+    assert json.loads(path.read_bytes().splitlines()[-1])["aiTitle"] == "Fix project import"
+    assert cli.StateStore().get("antigravity", "old") == {"content_sig": "protected"}
+    antigravity._COMPANION_PB.write_bytes(b"\xff")
+    assert cli.main(args) == 1
+    assert cli.main([*args, "--session", "chat"]) == 0
+    assert cli.main([*args, "--session", "missing"]) == 1
+
+
+@pytest.mark.parametrize("command", [
+    ["once", "--historical", "--all"], ["run", "--dry-run"], ["list", "--json"], ["install"],
+])
+def test_broken_config_cannot_enable_writes_or_auto_naming(command, monkeypatch, capsys):
+    path = cli.util.config_path()
+    path.parent.mkdir(parents=True)
+    payload = b'dry_run = true\nnamer = "heuristic"\ntools = ['
+    path.write_bytes(payload)
+    monkeypatch.setattr(cli, "_build", lambda _: pytest.fail("unsafe fallback to defaults"))
+    monkeypatch.setattr(cli.service, "install", lambda: pytest.fail("unsafe service install"))
+    assert cli.main(command) == 1
+    assert "config" in capsys.readouterr().err
+    assert path.read_bytes() == payload and not cli.util.state_path().exists()
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"broken":', b"[]", b"\xff", b'{"a":NaN}', b'{"a":1e999}', b'{"a":"\\ud800"}',
+])
+def test_invalid_state_stops_pass_before_any_rename(isolated_home, payload, capsys):
+    chat = isolated_home / ".claude/projects/project/chat.jsonl"
+    chat.parent.mkdir(parents=True)
+    original = b'{"type":"last-prompt","lastPrompt":"Fix report export"}'
+    chat.write_bytes(original)
+    state = cli.util.state_path()
+    state.parent.mkdir(parents=True)
+    state.write_bytes(payload)
+    assert cli.main(["once", "--session", "chat", "--namer", "heuristic"]) == 1
+    assert "state" in capsys.readouterr().err
+    assert chat.read_bytes() == original and state.read_bytes() == payload
+
+
+def test_redirected_legacy_encoding_does_not_break_json_or_state(isolated_home, monkeypatch):
+    import io
+
+    chat = isolated_home / ".claude/projects/p/chat.jsonl"
+    chat.parent.mkdir(parents=True)
+    chat.write_bytes(json.dumps({"type": "last-prompt", "lastPrompt": "修复导出功能"}).encode())
+    with io.BytesIO() as data, io.TextIOWrapper(data, encoding="cp1252") as stream:
+        monkeypatch.setattr(cli.sys, "stdout", stream)
+        assert cli.main(["once", "--session", "chat", "--namer", "heuristic"]) == 0
+        assert cli.StateStore().get("claude-code", "chat")["title"] == "修复导出功能"
+        stream.seek(0)
+        stream.truncate()
+        assert cli.main(["list", "--json", "--namer", "heuristic"]) == 0
+        stream.flush()
+        assert json.loads(data.getvalue())[0]["title"] == "修复导出功能"
+
+
+@pytest.mark.parametrize("json_mode", [True, False])
+@pytest.mark.parametrize("limit", [0, 1])
+def test_list_limits_naming_work_before_it_calls_the_provider(
+    monkeypatch, capsys, json_mode, limit,
+):
+    now = time.time()
+    sessions = [Session("fake", sid, sid, now - age) for sid, age in (
+        ("older", 900), ("recent", 400), ("oldest", 1000),
+    )]
+    calls = []
+
+    def generate(messages, old_title, **kwargs):
+        calls.append(old_title)
+        return "New"
+
+    adapter = FakeAdapter(sessions, {s.id: [Message("user", "build export")] for s in sessions})
+    monkeypatch.setattr(cli, "get_adapters", lambda _: [adapter])
+    monkeypatch.setattr(cli, "get_namer", lambda _: SimpleNamespace(name="fake", generate=generate))
+    flags = ["--json"] if json_mode else []
+    assert cli.main(["list", "--limit", str(limit), *flags]) == 0
+    assert calls == ["recent"][:limit]
+    out = capsys.readouterr().out
+    if json_mode:
+        assert [item["id"] for item in json.loads(out)] == calls
+    else:
+        assert f"and {len(sessions) - limit} more" in out
