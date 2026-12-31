@@ -273,8 +273,12 @@ def _uninstall_windows() -> int:
     if not lnk.exists():
         util.log("no Startup shortcut installed")
         return 0
+    # A daemon can exit between enumeration and stop. Only suppress that
+    # case. Leave the shortcut in place so an actual failure can be retried.
     _ps(_DAEMONS + " | ForEach-Object { "
-        "Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+        "$daemonId = $_.ProcessId; "
+        "try { Stop-Process -Id $daemonId -Force -ErrorAction Stop } "
+        "catch { if (Get-Process -Id $daemonId -ErrorAction SilentlyContinue) { throw } } }")
     lnk.unlink()
     util.log("removed Startup shortcut")
     return 0

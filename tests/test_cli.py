@@ -891,3 +891,20 @@ def test_invalid_state_stops_pass_before_any_rename(isolated_home, payload, caps
     assert cli.main(["once", "--session", "chat", "--namer", "heuristic"]) == 1
     assert "state" in capsys.readouterr().err
     assert chat.read_bytes() == original and state.read_bytes() == payload
+
+
+def test_redirected_legacy_encoding_does_not_break_json_or_state(isolated_home, monkeypatch):
+    import io
+
+    chat = isolated_home / ".claude/projects/p/chat.jsonl"
+    chat.parent.mkdir(parents=True)
+    chat.write_bytes(json.dumps({"type": "last-prompt", "lastPrompt": "修复导出功能"}).encode())
+    with io.BytesIO() as data, io.TextIOWrapper(data, encoding="cp1252") as stream:
+        monkeypatch.setattr(cli.sys, "stdout", stream)
+        assert cli.main(["once", "--session", "chat", "--namer", "heuristic"]) == 0
+        assert cli.StateStore().get("claude-code", "chat")["title"] == "修复导出功能"
+        stream.seek(0)
+        stream.truncate()
+        assert cli.main(["list", "--json", "--namer", "heuristic"]) == 0
+        stream.flush()
+        assert json.loads(data.getvalue())[0]["title"] == "修复导出功能"

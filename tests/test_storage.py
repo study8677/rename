@@ -642,3 +642,15 @@ def test_config_symlink_resolves_only_to_readable_settings(tmp_path, make_symlin
         config.load(path, strict=True, preview=True)
     target.write_text('namer = "heuristic"')
     assert config.load(path, strict=True).namer == "heuristic"
+
+
+def test_windowless_logging_cannot_append_to_other_files(tmp_path, monkeypatch):
+    target = tmp_path / "other"
+    target.write_bytes(b"original")
+    log = util.log_path()
+    log.parent.mkdir(parents=True)
+    os.link(target, log)
+    with monkeypatch.context() as mp:
+        mp.setattr(util.sys, "stdout", None)
+        util.log("daemon event")
+    assert target.read_bytes() == b"original"

@@ -224,7 +224,7 @@ def cmd_list(args) -> int:
             }
             for _a, p in plans
         ]
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, indent=2))
         return 0
     by_tool: dict[str, list] = {}
     for adapter, plan in plans:
@@ -300,7 +300,7 @@ def cmd_status(args) -> int:
                 for adapter in all_adapters()
             ],
         }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, indent=2))
         return 0
 
     print(bold(f"rename {__version__}"))
@@ -489,7 +489,7 @@ def cmd_search(args) -> int:
             }
             for _la, _label, s, snippet in hits[: args.limit]
         ]
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, indent=2))
         return 0
 
     if not hits:
@@ -577,7 +577,6 @@ def cmd_stats(args) -> int:
                     "total": total,
                     "oldest_active_seconds": round(now - oldest[0]) if oldest else None,
                 },
-                ensure_ascii=False,
                 indent=2,
             )
         )

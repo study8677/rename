@@ -243,3 +243,18 @@ def test_systemd_disable_failure_checks_partial_install(manager, code, status, e
     assert unit.exists() != remove
     if remove:
         assert run.call_args.args[0][-1] == "daemon-reload"
+
+
+def test_windows_uninstall_retains_shortcut_if_daemon_cannot_stop(manager):
+    system, run = manager
+    system.platform = "win32"
+    shortcut = service._windows_shortcut()
+    shortcut.parent.mkdir(parents=True)
+    shortcut.touch()
+    run.return_value = subprocess.CompletedProcess([], 1, "", "Access denied")
+    assert service.uninstall() == 1
+    assert shortcut.exists()
+    script = run.call_args.args[0][-1]
+    assert "Stop-Process -Id" in script
+    assert "-Force -ErrorAction SilentlyContinue" not in script
+    assert "throw" in script

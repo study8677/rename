@@ -249,13 +249,19 @@ def log(msg: str, *, level: str = "info") -> None:
         try:
             path = log_path()
             path.parent.mkdir(parents=True, exist_ok=True)
-            if not path.is_symlink():
-                with path.open("a", encoding="utf-8") as output:
-                    print(line, file=output)
+            if not path.exists():
+                atomic_write(path, b"", create_only=True)
+            with open_regular(path, append=True) as output:
+                output.write((line + "\n").encode("utf-8", "backslashreplace"))
         except OSError:
             pass
         return
-    print(line, file=stream, flush=True)
+    try:
+        print(line, file=stream, flush=True)
+    except UnicodeEncodeError:
+        # A redirected Windows stream may not support arrows or session titles.
+        # A logging error after a rename must not prevent saving its signature.
+        print(ascii(line)[1:-1], file=stream, flush=True)
 
 
 # --------------------------------------------------------------------------- #

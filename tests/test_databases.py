@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -261,8 +261,10 @@ def test_composer_discovery_rich_text_and_rollback(product, adapter, isolated_ho
 
 @pytest.mark.parametrize("mode", ["ro", "rw"])
 def test_sqlite_unc_uri_keeps_host_in_path(monkeypatch, tmp_path, mode):
-    unc = PureWindowsPath(r"\\server\share\folder #\db%.sqlite")
-    monkeypatch.setattr(Path, "as_uri", lambda _: unc.as_uri())
+    unc = "file://server/share/folder%20%23/db%25.sqlite"
+    if os.name == "nt":
+        unc = Path(r"\\server\share\folder #\db%.sqlite").as_uri()
+    monkeypatch.setattr(Path, "as_uri", lambda _: unc)
     connect = Mock()
     monkeypatch.setattr(sqlite3, "connect", connect)
     _sqlite._open(tmp_path / "db", mode)
