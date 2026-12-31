@@ -273,7 +273,7 @@ class Engine:
             if not getattr(adapter, "discovery_incomplete", False):
                 # A daemon may outlive a mounted store. Its disappearance
                 # does not mean every previously tracked session was deleted.
-                if sessions or is_available(adapter):
+                if getattr(adapter, "prune_missing", True) and (sessions or is_available(adapter)):
                     healthy.add(adapter.name)
             elif session_filter is None and not getattr(adapter, "discovery_offline", False):
                 self.last_pass_failed = True

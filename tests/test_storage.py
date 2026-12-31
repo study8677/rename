@@ -654,3 +654,29 @@ def test_windowless_logging_cannot_append_to_other_files(tmp_path, monkeypatch):
         mp.setattr(util.sys, "stdout", None)
         util.log("daemon event")
     assert target.read_bytes() == b"original"
+
+
+def test_bounded_aider_walk_cannot_prune_unvisited_sessions(isolated_home, monkeypatch):
+    adapter = aider.AiderAdapter()
+    for folder in (isolated_home, isolated_home / "project"):
+        folder.mkdir(exist_ok=True)
+        (folder / ".aider.chat.history.md").write_text("Fix report export")
+    sessions = adapter.discover(0)
+    assert len(sessions) == 2
+    state = StateStore()
+    for session in sessions:
+        state.update("aider", session.id, content_sig="manual", seen_active=session.last_active)
+    state.save()
+    monkeypatch.setattr(aider, "_MAX_DIRS_WALKED", 1)
+    assert len(adapter.discover(0)) == 1
+    engine = Engine(config.Config(), [adapter], HeuristicNamer(), state)
+    assert engine.tick() == (0, 0)
+    assert StateStore().tracked_count() == 2
+
+
+def test_aider_walk_stays_under_home(tmp_path, monkeypatch):
+    # A directory junction can appear as a normal directory to os.walk.
+    outside = tmp_path / ".aider.chat.history.md"
+    outside.touch()
+    monkeypatch.setattr(aider, "_walk_for_aider_chats", lambda _: [outside])
+    assert aider._discover_chats() == []

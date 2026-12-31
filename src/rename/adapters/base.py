@@ -26,6 +26,8 @@ class Adapter(ABC):
     discovery_incomplete = False
     # A closed app can prevent a complete scan without a storage failure.
     discovery_offline = False
+    # Only an exhaustive store index can establish that a session is gone.
+    prune_missing = True
 
     def discovery_warning(self, error: Exception | str) -> None:
         self.discovery_incomplete = True

@@ -68,6 +68,7 @@ def _discover_chats() -> list[Path]:
         chats.append(home_chat)
     chats.extend(_walk_for_aider_chats(Path.home()))
     # Deduplicate, preserve order.
+    home = Path.home().resolve()
     seen: set[Path] = set()
     out: list[Path] = []
     for p in chats:
@@ -77,7 +78,7 @@ def _discover_chats() -> list[Path]:
             rp = p.resolve(strict=True)
         except (OSError, RuntimeError):
             continue
-        if rp in seen:
+        if rp in seen or not rp.is_relative_to(home):
             continue
         seen.add(rp)
         out.append(rp)
@@ -87,6 +88,7 @@ def _discover_chats() -> list[Path]:
 class AiderAdapter(Adapter):
     name = "aider"
     label = "Aider"
+    prune_missing = False  # discovery stops at a depth and directory budget
 
     def available(self) -> bool:
         return bool(_discover_chats())
@@ -132,7 +134,11 @@ class AiderAdapter(Adapter):
     def read_transcript(self, session: Session) -> list[Message]:
         chat = Path(session.meta.get("chat") or "")
         try:
-            text = util.read_regular(chat).decode("utf-8", errors="replace")
+            with util.open_regular(chat) as source:
+                # Four bytes per character covers even a full tail of emoji.
+                size = source.seek(0, os.SEEK_END)
+                source.seek(max(0, size - 4 * _MAX_TRANSCRIPT_CHARS))
+                text = source.read(4 * _MAX_TRANSCRIPT_CHARS).decode("utf-8", errors="replace")
         except OSError:
             return []
         # Aider's chat history is structured with "####" headers for user
