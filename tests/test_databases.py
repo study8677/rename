@@ -267,6 +267,7 @@ def test_sqlite_unc_uri_keeps_host_in_path(monkeypatch, tmp_path, mode):
     monkeypatch.setattr(Path, "as_uri", lambda _: unc)
     connect = Mock()
     monkeypatch.setattr(sqlite3, "connect", connect)
+    (tmp_path / "db").touch()
     _sqlite._open(tmp_path / "db", mode)
     connect.assert_called_once_with(
         f"file:////server/share/folder%20%23/db%25.sqlite?mode={mode}",
@@ -406,3 +407,21 @@ def test_codex_new_rollout_activity_before_index_catches_up(tmp_path, monkeypatc
         with pytest.raises(RuntimeError, match="changed"):
             adapter.set_title(session, "stale")
         assert con.execute("SELECT title FROM threads").fetchone()[0] == "old"
+
+
+@pytest.mark.parametrize("mode", ["ro", "rw"])
+def test_sqlite_rejects_special_paths_before_connect(tmp_path, monkeypatch, mode):
+    connect = Mock()
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with pytest.raises(OSError):
+        _sqlite._open(tmp_path, mode)
+    connect.assert_not_called()
+
+
+def test_hardlinked_database_cannot_be_updated_via_alias(tmp_path):
+    db = tmp_path / "store.db"
+    db.touch()
+    alias = tmp_path / "alias.db"
+    os.link(db, alias)
+    with pytest.raises(OSError, match="hard-linked"), _sqlite.connect_write(alias):
+        pytest.fail("opened a second journal path for the same database")

@@ -68,7 +68,7 @@ def log_path() -> Path:
     return state_dir() / "rename.log"
 
 
-def _regular_info(path: Path) -> os.stat_result:
+def regular_info(path: Path) -> os.stat_result:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise OSError(f"refusing symlink or non-regular file: {path}")
@@ -78,13 +78,13 @@ def _regular_info(path: Path) -> os.stat_result:
 @contextmanager
 def open_regular(path: Path, *, append: bool = False):
     """Open an existing file without following a substituted link or blocking on a FIFO."""
-    _regular_info(path)
+    regular_info(path)
     flags = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
     flags |= getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "a+b" if append else "rb") as source:
         info = os.fstat(source.fileno())
-        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, _regular_info(path)):
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, regular_info(path)):
             raise OSError(f"file changed while opening: {path}")
         if append and info.st_nlink > 1:
             raise OSError(f"refusing to append to a hard link: {path}")
@@ -145,7 +145,7 @@ def atomic_write(
     create_only returns False if another file already exists.
     """
     try:
-        info = _regular_info(path)
+        info = regular_info(path)
     except FileNotFoundError:
         info = None
     if info is not None and create_only:
@@ -162,11 +162,11 @@ def atomic_write(
             try:
                 _publish_new(tmp, path, data)
             except FileExistsError:
-                _regular_info(path)
+                regular_info(path)
                 return False
         else:
             try:
-                _regular_info(path)
+                regular_info(path)
             except FileNotFoundError:
                 if expected is not None:
                     raise
@@ -201,7 +201,7 @@ def update_json_title(
 ) -> None:
     original = read_regular(path)
     data = json_object(original.decode("utf-8"), unique_keys=True)
-    check_unchanged(version, _regular_info(path))
+    check_unchanged(version, regular_info(path))
     key = "summary" if prefer_summary and "summary" in data else "title"
     data[key] = title
     updated = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")

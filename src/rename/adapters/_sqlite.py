@@ -7,14 +7,20 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from .. import util
+
 _TIMEOUT = 5.0
 
 
 def _open(path: Path | str, mode: str) -> sqlite3.Connection:
     # URI modes never create a database if it vanished since discovery.
     file = Path(path)
-    if mode == "rw" and file.is_symlink():
-        raise OSError(f"refusing to write a linked database: {file}")
+    try:
+        info = util.regular_info(file)
+    except FileNotFoundError as exc:
+        raise sqlite3.OperationalError(f"missing database: {file}") from exc
+    if mode == "rw" and info.st_nlink > 1:
+        raise OSError(f"refusing to write a hard-linked database: {file}")
     uri = file.absolute().as_uri()
     # SQLite accepts UNC hosts in the path, but rejects remote URI authorities.
     authority = uri.removeprefix("file://").partition("/")[0]

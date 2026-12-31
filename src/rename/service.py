@@ -37,6 +37,15 @@ def _systemd_unit() -> Path:
     return Path.home() / ".config" / "systemd" / "user" / "rename.service"
 
 
+def _installed(path: Path) -> bool:
+    """Never ask a service manager to unload an unrelated linked definition."""
+    try:
+        util.regular_info(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _passthrough_env() -> dict[str, str]:
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
     for key in _PASS_ENV:
@@ -89,6 +98,11 @@ def _install_launchd() -> int:
     plist.parent.mkdir(parents=True, exist_ok=True)
     log = util.log_path()
     log.parent.mkdir(parents=True, exist_ok=True)
+    # launchd opens these paths on our behalf. Validate existing logs and
+    # create new ones privately before publishing a launch agent.
+    util.atomic_write(log, b"", create_only=True)
+    if util.regular_info(log).st_nlink > 1:
+        raise OSError(f"refusing linked log: {log}")
     spec = {
         "Label": LABEL,
         "ProgramArguments": _program_args(),
@@ -110,7 +124,7 @@ def _install_launchd() -> int:
 
 def _uninstall_launchd() -> int:
     plist = _launch_agent_plist()
-    if not plist.exists():
+    if not _installed(plist):
         util.log("no launchd agent installed")
         return 0
     result = _run(["launchctl", "unload", "-w", str(plist)])
@@ -172,7 +186,7 @@ WantedBy=default.target
 
 def _uninstall_systemd() -> int:
     unit = _systemd_unit()
-    if not unit.exists():
+    if not _installed(unit):
         util.log("no systemd user service installed")
         return 0
     ctl = ["systemctl", "--user"]
@@ -270,7 +284,7 @@ def _running_daemon_count() -> int:
 
 def _uninstall_windows() -> int:
     lnk = _windows_shortcut()
-    if not lnk.exists():
+    if not _installed(lnk):
         util.log("no Startup shortcut installed")
         return 0
     # A daemon can exit between enumeration and stop. Only suppress that
@@ -294,7 +308,7 @@ def status_line() -> str:
 
 def _status_line() -> str:
     if sys.platform == "darwin":
-        if not _launch_agent_plist().exists():
+        if not _installed(_launch_agent_plist()):
             return "daemon: not installed (launchd)"
         res = _run(["launchctl", "list"])
         _check(res, "launchctl list")
@@ -304,14 +318,14 @@ def _status_line() -> str:
         )
         return f"daemon: {'running' if running else 'installed (not running)'} (launchd)"
     if sys.platform.startswith("linux"):
-        if not _systemd_unit().exists():
+        if not _installed(_systemd_unit()):
             return "daemon: not installed (systemd)"
         res = _run(["systemctl", "--user", "is-active", "rename.service"])
         if res.returncode not in (0, 3, 4):
             _check(res, "systemctl is-active")
         return f"daemon: {res.stdout.strip() or 'unknown'} (systemd)"
     if sys.platform == "win32":
-        if not _windows_shortcut().exists():
+        if not _installed(_windows_shortcut()):
             return "daemon: not installed (Windows Startup)"
         state = (
             "running" if _running_daemon_count() > 0 else "installed (starts at sign-in)"

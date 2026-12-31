@@ -258,3 +258,29 @@ def test_windows_uninstall_retains_shortcut_if_daemon_cannot_stop(manager):
     assert "Stop-Process -Id" in script
     assert "-Force -ErrorAction SilentlyContinue" not in script
     assert "throw" in script
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_linked_service_is_never_passed_to_manager(platform, manager, tmp_path, make_symlink):
+    system, run = manager
+    system.platform = platform
+    path = {"linux": service._systemd_unit, "darwin": service._launch_agent_plist,
+            "win32": service._windows_shortcut}[platform]()
+    target = tmp_path / "unrelated"
+    target.touch()
+    path.parent.mkdir(parents=True)
+    make_symlink(path, target)
+    assert service.uninstall() == 1
+    assert path.is_symlink() and target.exists()
+    run.assert_not_called()
+
+
+def test_launchd_refuses_redirected_log(manager, tmp_path, make_symlink):
+    system, run = manager
+    system.platform = "darwin"
+    log = service.util.log_path()
+    log.parent.mkdir(parents=True)
+    make_symlink(log, tmp_path / "unrelated")
+    assert service.install() == 1
+    run.assert_not_called()
+    assert log.is_symlink() and not service._launch_agent_plist().exists()
