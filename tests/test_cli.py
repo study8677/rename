@@ -357,6 +357,35 @@ def _stub_list(monkeypatch, plans, now):
     monkeypatch.setattr(cli.util, "now", lambda: now)
 
 
+@pytest.mark.parametrize("limit, shown", [(0, 0), (1, 2), (3, 3)])
+def test_list_summary_counts_hidden_proposals_across_tools(capsys, monkeypatch, limit, shown):
+    a, b = SimpleNamespace(label="A"), SimpleNamespace(label="B")
+    plans = [
+        (a, RenamePlan(Session("a", "1", "Hidden", 100), "rename", new_title="First")),
+        (a, RenamePlan(Session("a", "2", "Active", 200), "skip", reason="active")),
+        (b, RenamePlan(Session("b", "3", "Other", 150), "rename", new_title="Second")),
+    ]
+    engine = SimpleNamespace(plan=lambda: (plans, None, None))
+    namer = SimpleNamespace(name="fake")
+    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(batch_size=1))
+    monkeypatch.setattr(cli, "_build", lambda cfg: ([a, b], namer, None, engine))
+
+    assert cli.cmd_list(_args(limit=limit)) == 0
+    out = capsys.readouterr().out
+    assert f"Showing {shown} of 3 sessions. Proposed renames: 2. Batch limit: 1." in out
+    assert ("First" in out) == (limit >= 2)
+
+
+def test_list_empty_summary_without_batch_limit(capsys, monkeypatch):
+    engine = SimpleNamespace(plan=lambda: ([], None, None))
+    namer = SimpleNamespace(name="fake")
+    monkeypatch.setattr(cli.config_mod, "load", lambda: Config(batch_size=0))
+    monkeypatch.setattr(cli, "_build", lambda cfg: ([FakeAdapter([])], namer, None, engine))
+
+    assert cli.cmd_list(_args()) == 0
+    assert "Showing 0 of 0 sessions. Proposed renames: 0. Batch limit: none." in capsys.readouterr().out
+
+
 def test_list_json_preview(capsys, monkeypatch):
     now = 1_700_000_000
     plans = [
