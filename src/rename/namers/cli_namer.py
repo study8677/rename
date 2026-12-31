@@ -38,6 +38,8 @@ def _scratch_cwd() -> str:
     """Isolated cwd so a leaking CLI cannot dump sessions into a user project."""
     path = util.state_dir() / "namer-scratch"
     path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise OSError("refusing linked namer scratch directory")
     return str(path)
 
 
@@ -59,6 +61,7 @@ def _unknown_flag(stderr: str) -> bool:
 def _run(
     argv: list[str],
     *,
+    prompt: str | None = None,
     env: dict[str, str] | None = None,
     cwd: str | None = None,
 ):
@@ -72,7 +75,10 @@ def _run(
             text=True,
             encoding="utf-8",
             errors="replace",
-            stdin=subprocess.DEVNULL,
+            # Don't expose transcript excerpts in process listings or pass
+            # them through a Windows batch wrapper's argument parser.
+            input=prompt,
+            stdin=subprocess.DEVNULL if prompt is None else None,
             timeout=_TIMEOUT,
             env=merged,
             cwd=cwd,
@@ -87,26 +93,28 @@ def _run_ephemeral(
     optional: tuple[str, ...],
     trailing: list[str],
     *,
+    prompt: str,
     env: dict[str, str] | None = None,
     cwd: str | None = None,
 ):
     """Run with persistence-killing flags; retry without them on older CLIs."""
-    proc = _run(required + list(optional) + trailing, env=env, cwd=cwd)
+    proc = _run(required + list(optional) + trailing, prompt=prompt, env=env, cwd=cwd)
     if proc is not None and proc.returncode != 0 and _unknown_flag(proc.stderr):
-        proc = _run(required + trailing, env=env, cwd=cwd)
+        proc = _run(required + trailing, prompt=prompt, env=env, cwd=cwd)
     return proc
 
 
 class CliNamer(Namer):
     def __init__(self, name: str, options: dict | None = None):
         self.name = name  # "claude" or "codex"
+        self._executable = shutil.which(name)
         self.options = {
             key: value.strip() for key, value in (options or {}).items()
             if isinstance(value, str) and value.isprintable()
         }
 
     def available(self) -> bool:
-        return shutil.which(self.name) is not None
+        return self._executable is not None
 
     def _prompt(self, messages) -> str | None:
         excerpt = build_excerpt(messages)
@@ -116,7 +124,7 @@ class CliNamer(Namer):
 
     # -- claude ------------------------------------------------------------ #
     def _generate_claude(self, prompt: str) -> str | None:
-        argv = ["claude"]
+        argv = [self._executable or self.name]
         model = self.options.get("model", _CLAUDE_DEFAULT_MODEL)
         if model:
             argv += ["--model", str(model)]
@@ -124,7 +132,8 @@ class CliNamer(Namer):
         proc = _run_ephemeral(
             argv,
             _CLAUDE_EPHEMERAL_FLAGS,
-            ["-p", prompt],
+            ["-p"],
+            prompt=prompt,
             env=env,
             cwd=_scratch_cwd(),
         )
@@ -147,7 +156,7 @@ class CliNamer(Namer):
         fd, out_path = tempfile.mkstemp(prefix="rename-codex-", suffix=".txt")
         os.close(fd)
         try:
-            argv = ["codex", "exec"]
+            argv = [self._executable or self.name, "exec"]
             model = self.options.get("model", _CODEX_DEFAULT_MODEL)
             if model:
                 argv += ["-m", str(model)]
@@ -157,7 +166,8 @@ class CliNamer(Namer):
             proc = _run_ephemeral(
                 argv,
                 _CODEX_EPHEMERAL_FLAGS,
-                ["--output-last-message", out_path, prompt],
+                ["--output-last-message", out_path, "-"],
+                prompt=prompt,
                 cwd=_scratch_cwd(),
             )
             if proc is None:
@@ -169,7 +179,7 @@ class CliNamer(Namer):
                 )
                 return None
             try:
-                text = Path(out_path).read_text(encoding="utf-8", errors="replace")
+                text = util.read_regular(Path(out_path)).decode("utf-8", errors="replace")
             except OSError:
                 return None
             lines = [ln.strip() for ln in text.splitlines() if ln.strip()]

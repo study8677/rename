@@ -55,6 +55,7 @@ class _Proc:
 
 def test_claude_uses_fast_model_and_clean_output(monkeypatch):
     seen = {}
+    monkeypatch.setattr(cli_namer.shutil, "which", _which("claude"))
 
     def fake_run(argv, **kw):
         seen["argv"] = argv
@@ -66,7 +67,7 @@ def test_claude_uses_fast_model_and_clean_output(monkeypatch):
     monkeypatch.setattr(cli_namer.subprocess, "run", fake_run)
     title = cli_namer.CliNamer("claude", {}).generate(_MSGS)
     assert title == "Add CSV export and fix pagination"
-    assert seen["argv"][0] == "claude"
+    assert seen["argv"][0] == "/usr/bin/claude"
     assert "--model" in seen["argv"] and "haiku" in seen["argv"]
     assert "--no-session-persistence" in seen["argv"]
     assert "--bare" in seen["argv"]
@@ -281,7 +282,8 @@ def test_cli_namer_errors_and_temp_cleanup(name, monkeypatch, capsys):
             outputs.append(Path(argv[argv.index("--output-last-message") + 1]))
         assert kwargs["encoding"] == "utf-8" and kwargs["errors"] == "replace"
         assert kwargs["env"]["EXAMPLE"] == "kept"
-        assert kwargs["timeout"] == 90 and kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["timeout"] == 90 and kwargs["stdin"] is None
+        assert "CSV export" in kwargs["input"]
         result = next(failures)
         if isinstance(result, Exception):
             raise result
@@ -317,3 +319,50 @@ def test_explicit_namer_selection(monkeypatch):
     assert get_namer(Config(namer=" codex ")).name == "codex"
     assert get_namer(Config(namer="claude")).name == "heuristic"
     assert get_namer(Config(namer="other")).name == "heuristic"
+
+
+@pytest.mark.parametrize("name", ["claude", "codex"])
+def test_namer_pipes_transcript_even_when_retrying(name, monkeypatch):
+    marker = 'private project "quoted" & 进度'
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert marker not in " ".join(argv)
+        assert marker in kwargs["input"]
+        assert kwargs.get("stdin") is None
+        assert argv[-1] == ("-p" if name == "claude" else "-")
+        if len(calls) == 1:
+            return _Proc(1, stderr="unknown option")
+        if name == "codex":
+            Path(argv[argv.index("--output-last-message") + 1]).write_text("Title")
+        return _Proc(stdout="Title")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert cli_namer.CliNamer(name).generate([Message("user", marker)]) == "Title"
+    assert len(calls) == 2
+
+
+def test_codex_does_not_read_substituted_output(monkeypatch, tmp_path, make_symlink):
+    target = tmp_path / "other"
+    target.write_text("unrelated")
+
+    def run(argv, **kwargs):
+        output = Path(argv[argv.index("--output-last-message") + 1])
+        output.unlink()
+        make_symlink(output, target)
+        return _Proc()
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert cli_namer.CliNamer("codex").generate(_MSGS) is None
+    assert target.read_bytes() == b"unrelated"
+
+
+def test_unicode_prompt_reaches_real_child_only_through_stdin():
+    prompt = '修复导出 "reports" & charts'
+    proc = cli_namer._run(
+        [sys.executable, "-c",
+         "import sys; assert len(sys.argv) == 1; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+        prompt=prompt,
+    )
+    assert proc.returncode == 0 and proc.stdout == prompt
