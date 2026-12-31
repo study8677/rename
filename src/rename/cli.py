@@ -224,17 +224,18 @@ def cmd_list(args) -> int:
         by_tool.setdefault(adapter.label, []).append(plan)
 
     now = util.now()
-    would_rename = 0
+    proposed = sum(plan.action == "rename" for _, plan in plans)
+    shown = 0
     print()
     for label, group in by_tool.items():
         group.sort(key=lambda p: p.session.last_active, reverse=True)
         print(bold(label))
         for plan in group[: args.limit]:
+            shown += 1
             s = plan.session
             idle = util.fmt_dur(s.idle_seconds(now))
             cur = trunc(s.title or "—", 36)
             if plan.action == "rename":
-                would_rename += 1
                 right = green("→ " + (plan.new_title or ""))
             elif plan.reason.startswith("active"):
                 right = dim("· active")
@@ -247,7 +248,8 @@ def cmd_list(args) -> int:
 
     print(
         dim(
-            f"{would_rename} session(s) would be renamed next pass "
+            f"Showing {shown} of {len(plans)} sessions. Proposed renames: {proposed}. "
+            f"Batch limit: {cfg.batch_size or 'none'}. "
             f"(idle ≥ {util.fmt_dur(cfg.idle_seconds)}, namer={namer.name}). "
             "Run `rename once` to apply, or `rename install` to do it continuously."
         )
